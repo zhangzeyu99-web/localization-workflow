@@ -372,15 +372,22 @@ def _run_pipeline(
     initial_lint_path = work_dir / "cache_lint.json"
 
     def lint_initial() -> dict[str, Any]:
+        from utils.semantic_regression import NARRATIVE_REPAIR_HINTS
+
         result = cache_lint(
             translation.cache_jsonl,
             target_langs=target_langs,
             term_base=term_base,
         )
-        _write_json(initial_lint_path, result)
+        deferred = [
+            issue for issue in result["issues"]
+            if proofread_mode == "full" and issue["type"] == "known_semantic_regression"
+            and issue["detail"] in NARRATIVE_REPAIR_HINTS
+        ]
+        _write_json(initial_lint_path, {**result, **({"deferred_to_full_review": deferred} if deferred else {})})
         surface = scan_cache_surface(_read_jsonl(translation.cache_jsonl), target_langs)
         _write_json(work_dir / 'initial_surface_precheck.json', surface)
-        if result["hard_blockers"] and task_mode != 'review':
+        if result["hard_blockers"] > len(deferred) and task_mode != 'review':
             raise ValueError(f"cache-lint failed with {result['hard_blockers']} hard blockers")
         if surface['hard_blockers'] and proofread_mode not in {'sampled', 'full'}:
             raise ValueError(f"surface precheck failed with {surface['hard_blockers']} hard blockers")

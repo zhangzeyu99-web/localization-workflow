@@ -1,4 +1,5 @@
 import pytest
+from narrative_fixtures import narrative_receipts
 
 from utils.large_text_multilingual_proofread import _validate_audit, _review_signature
 
@@ -175,8 +176,7 @@ def test_scene_target_evidence_reaches_real_review_audit_and_survives_revert(tmp
             return [{'review_key':row['review_key'],'lang':'DE',
                      'decision':'ACCEPT' if row['status']=='KEEP' else 'REVERT',
                      'final':row['current'], 'reason':'Tisch is masculine.',
-                     'semantic_check':{'source_meaning':'The table.','final_meaning':'The table.',
-                                       'meaning_preserved':True,'roles_preserved':True,'tone_preserved':True}}
+                     **narrative_receipts(row)}
                     for row in rows]
 
     rows=[{'key':str(i),'source_file':'a.xlsx','sheet':'S','row':i+2,'cn':cn,

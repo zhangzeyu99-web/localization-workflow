@@ -50,6 +50,7 @@ V2 默认 `--audit-policy all`，只有允许抽检的任务才使用 `risk_tier
 - 默认收敛为“术语一次定稿 → 正文翻译及合并校对 → 一次导出验收”。术语模型输入用 `request.json.review_packet`，不重复塞完整证据；原表默认只补本批命中空译。沿用正式 runner 默认分包，不为本批另造极小批脚本；额外模型复核必须对应未决问题或变更范围，不重审已通过的同版本缓存。具体执行及不减质量边界见上述文档。
 
 - 独立质量评估或深校复盘执行 `docs/INDEPENDENT_TRANSLATION_QUALITY_EVALUATION.md`：先提取同批已批准角色名基线；对白提供话轮和人物证据；二次审计输入必须含主控补齐的源文、原译及上下文。修改数和结构 QA 不能代替语言质量评估。
+- 显式标注的对白、旁白和档案描述，即使没有场景编号，也要盲读后核对承诺强度、修饰指代和目标语自然度；自然写法与刻意保留的停顿或歧义不改。二审证据绑定最终文本，只重读被二审改动的格。
 - 同表批准姓名在清空工作副本前用 `scripts/run_approved_name_snapshot.py` 的显式姓名行生成私有 JSON；后续 pack/cache-lint 共用该 `--term-base`。不得从普通对白猜姓名定义。对白深校按显式场景补齐当前目标话轮，审计接受须有语义证据；已知语义回归由确定性门禁兜底，不能因模型 ACCEPT 放行。
 
 - 大文本、多 workbook 或 5 个以上目标语言优先使用 `scripts/run_large_text_multilingual_runner.py run`，详细契约见 `docs/LARGE_TEXT_MULTILINGUAL_WORKFLOW_V2.md`。

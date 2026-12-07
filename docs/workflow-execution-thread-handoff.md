@@ -6,6 +6,8 @@
 
 V2 分层二审保留高风险 KEEP 的独立复核，自动接受须单列。仅授权开启重译标记后按新版 CN 处理明确变更，否定标记优先；调用及统计见 `LARGE_TEXT_MULTILINGUAL_WORKFLOW_V2.md`。
 
+显式标注的对白、旁白和档案描述，即使没有场景编号，也需要用目标盲读检查承诺强度、指代和自然度。只有变化格重新盲读，证据绑定最终文本；自然现译保持不变。适用范围及坏例、好例见 `INDEPENDENT_TRANSLATION_QUALITY_EVALUATION.md`。
+
 ## 大批量进度、调度与效率
 
 按 `RELAY_EFFICIENCY_AND_REPORTING.md` 执行。首轮未完成必须给条件 ETA、原因、剩余阶段和下一次回报时刻；runner 的 `status`、`record-report` 和只读 `queue-status` 为记录入口，不代发消息或代启动控制器。待确认格不拖住无依赖的已授权任务。缓存 UI/缩略语/编号系列检查前移，原生 pipeline complete 仍须结合项目 publication、真实 Excel 和视觉验收才能报正式交付。旧任务、已完成缓存和已暂停自动化不因本规则恢复。

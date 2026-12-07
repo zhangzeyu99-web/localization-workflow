@@ -1,5 +1,7 @@
 """Language guidance learned from reviewed copy; project names stay in private glossaries."""
 
+import json
+
 QUALITY_POLICY_VERSION = "native-baseline-v3-shared-name-terms"
 TRANSLATION_ERROR_VALUES = frozenset({
     "#N/A", "#REF!", "#VALUE!", "#DIV/0!", "#NAME?", "#NUM!", "#NULL!", "#SPILL!", "#CALC!",
@@ -36,6 +38,39 @@ VIETNAMESE_REVIEW_POLICY = (
     "replacement; for example, discovering is 'phát hiện', not 'gửi hiện'.\n"
 )
 
+NARRATIVE_REVIEW_POLICY = (
+    "For narrative_review_required=true, compare what is attempted, promised, possible or completed; "
+    "do not conflate a plan to search with a guarantee of finding. Identify who acts, who is affected "
+    "and what each clause or pronoun refers to. Check whether the target introduces a plausible wrong "
+    "reading the source does not have. Read dialogue aloud mentally in the target language and in its "
+    "register; flag concrete stiffness, calques or broken syntax, not alternate natural phrasing. "
+    "Preserve intentional hesitations, fragments, ambiguity and concise phrasing. "
+)
+
+_NARRATIVE_TYPES = frozenset({
+    "dialogue", "dialogue line", "story dialogue", "narrative", "narration", "cutscene", "dossier description",
+    "剧情对白", "剧情台词", "剧情说明", "剧情叙述", "档案描述", "对白", "台词", "旁白", "心声",
+})
+
+
+def requires_narrative_review(row: dict) -> bool:
+    """Route explicit prose types; prompt text or loose scene guesses are not a type."""
+    context = row.get("context")
+    if isinstance(context, str):
+        if context.lstrip().startswith("{"):
+            try:
+                context = json.loads(context)
+            except ValueError:
+                context = {}
+        else:
+            context = {"type": context}
+    if not isinstance(context, dict):
+        context = {}
+    return any(
+        str(value or "").strip().casefold() in _NARRATIVE_TYPES
+        for value in (row.get("text_type"), context.get("type"), context.get("text_type"))
+    )
+
 
 def localization_quality_policy(languages) -> str:
     if isinstance(languages, str):
@@ -46,7 +81,6 @@ def localization_quality_policy(languages) -> str:
 
 def requires_name_semantic_check(row: dict) -> bool:
     """Use explicit types or an exact glossary name, never source length/word shapes."""
-    import json
     from utils.name_policy import classify_name_type
     from utils.quality_harness_terms import CHARACTER_NAME_CATEGORIES
 

@@ -145,6 +145,8 @@ def test_private_wire_markers_cannot_enter_checkpoints_or_delivery(marker):
 
 def test_deep_proofread_partitions_after_single_language_projection(tmp_path):
     """Multi-language rows should not bloat single-language review partitioning."""
+    from narrative_fixtures import narrative_receipts
+
     target_langs = ["EN", "DE", "FR", "ES", "PT-PT"]
     draft_rows = []
     for i in range(40):
@@ -201,6 +203,7 @@ def test_deep_proofread_partitions_after_single_language_projection(tmp_path):
                     "decision": "ACCEPT",
                     "final": row["current"],
                     "reason": "verified",
+                    **narrative_receipts(row),
                 }
                 for row in rows
             ]

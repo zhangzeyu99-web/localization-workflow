@@ -32,9 +32,10 @@ from utils.large_text_multilingual_executor import (
 )
 from utils.large_text_multilingual_runner import load_manifest
 from utils.language_config import SUPPORTED_TRANSLATION_LANGUAGES
-from utils.localization_quality_policy import requires_name_semantic_check
+from utils.localization_quality_policy import requires_name_semantic_check, requires_narrative_review
 from utils.quality_harness_terms import is_fixed_glossary_seed
 from utils.relay_wire_integrity import wire_markers_changed
+from utils.semantic_regression import narrative_repair_hints
 from utils.structured_text_template import (
     ParsedTemplate,
     ReviewSlot,
@@ -117,6 +118,8 @@ def _review_signature(row: dict[str, Any], target_langs: list[str]) -> str:
             "reference_en": row.get("reference_en", ""),
             "reference_en_status": row.get("reference_en_status", "not_requested"),
             "context": row.get("context", ""),
+            **({"narrative_review_version": 2} if row.get("narrative_review_required")
+               or (":segment:" not in str(row.get("review_key") or "") and requires_narrative_review(row)) else {}),
             "dialogue_evidence": row.get("dialogue_evidence") or {},
             "risk_flags": row.get("risk_flags") or [],
             "tokens": row.get("tokens") or [],
@@ -171,7 +174,10 @@ def _language_context(value: Any, lang: str, *, english_reference: bool = False)
 
 
 def _language_review_row(row: dict[str, Any], lang: str) -> dict[str, Any]:
-    return {**row, 'translations': {lang: (row.get('translations') or {}).get(lang, '')},
+    current = (row.get('translations') or {}).get(lang, '')
+    hints = narrative_repair_hints(row, lang, current) if row.get('narrative_review_required') else []
+    return {**row, 'translations': {lang: current},
+            **({'confirmed_defect_hints': hints} if hints else {}),
             'context': _language_context(row.get('context') or '', lang),
             'term_hits': _language_context(row.get('term_hits') or [], lang, english_reference=True),
             'dialogue_evidence': _language_evidence(row.get('dialogue_evidence'), lang)}
@@ -198,6 +204,7 @@ def _review_row(row: dict[str, Any], review_key: str, target_langs: list[str]) -
         "term_hits": row.get("term_hits") or [],
         "seed_origin": row.get("seed_origin") or "",
         "name_semantic_check_required": requires_name_semantic_check(row),
+        **({"narrative_review_required": True} if requires_narrative_review(row) else {}),
         "translations": {
             lang: str((row.get("translations") or {}).get(lang) or "") for lang in target_langs
         },
@@ -215,6 +222,7 @@ def _is_high_risk_review_row(row: dict[str, object]) -> bool:
         or len(row.get("term_hits") or []) >= 3
         or explicit
         or row.get('name_semantic_check_required')
+        or row.get('narrative_review_required')
     )
 
 
@@ -550,6 +558,8 @@ def _validate_audit(
                 for field in ('meaning', 'predicate_object', 'tone')
             ):
                 raise ValueError('name semantic reading must be bound to the selected final text')
+        if fix.get("narrative_review_required"):
+            _validate_narrative_selection(fix, row, selected, decision)
         normalized = {
             "review_key": str(row["review_key"]),
             "lang": str(row["lang"]).upper(),
@@ -557,6 +567,7 @@ def _validate_audit(
             "final": final,
             "reason": str(row.get("reason") or ""),
             **({"semantic_check": check} if isinstance(check, dict) else {}),
+            **({"narrative_check": row["narrative_check"]} if fix.get("narrative_review_required") else {}),
             **({"independent_target_reading": row["independent_target_reading"]}
                if isinstance(row.get("independent_target_reading"), dict) else {}),
             **({"rejected_model_decision": row["rejected_model_decision"]}
@@ -637,6 +648,42 @@ def _retry_validated_cells(
         if feedback == previous_feedback:
             break
     raise ValueError(f'cell validation failed after {attempt + 1} attempts: {feedback}; exhausted={sorted(blocked)}')
+
+
+def _validate_narrative_selection(fix: dict, row: dict, selected: str, decision: str) -> None:
+    reading = row.get("independent_target_reading")
+    verdict = row.get("narrative_check")
+    if (not isinstance(reading, dict) or reading.get("text") != selected
+            or str(reading.get("review_key")) != str(fix["review_key"])
+            or reading.get("lang") != fix["lang"]
+            or not all(isinstance(reading.get(k), str) and reading[k].strip()
+                       for k in ("speech_act", "referents", "fluency_reason"))
+            or reading.get("fluency") not in ("natural", "concrete_issue")
+            or reading.get("referent_status") not in ("clear", "ambiguous")):
+        raise ValueError("narrative blind reading missing or not bound to selected final text")
+    semantic = row.get("semantic_check")
+    if (not isinstance(semantic, dict) or semantic.get("target_text") != selected
+            or not all(isinstance(semantic.get(k), str) and semantic[k].strip()
+                       for k in ("source_meaning", "final_meaning"))
+            or any(semantic.get(k) is not True for k in ("meaning_preserved", "roles_preserved", "tone_preserved"))):
+        raise ValueError("narrative semantic evidence missing or not bound to selected final text")
+    if (not isinstance(verdict, dict) or verdict.get("target_text") != selected
+            or any(verdict.get(k) is not True for k in ("speech_act_preserved", "no_new_ambiguity", "natural_target"))):
+        raise ValueError("narrative audit unresolved: check commitment, referents and naturalness")
+    if reading["fluency"] == "concrete_issue" and not (
+        isinstance(verdict.get("fluency_override_reason"), str) and verdict["fluency_override_reason"].strip()
+    ):
+        raise ValueError("narrative blind reading found a concrete fluency issue")
+    if reading["referent_status"] == "ambiguous" and not (
+        isinstance(verdict.get("referent_override_reason"), str) and verdict["referent_override_reason"].strip()
+    ):
+        raise ValueError("narrative blind reading found unresolved referent ambiguity")
+    if decision == "ACCEPT" and selected != fix.get("suggested"):
+        raise ValueError("narrative ACCEPT must preserve the suggestion; changed wording needs REVISE")
+    if selected != fix.get("current") and not (
+        isinstance(verdict.get("change_reason"), str) and verdict["change_reason"].strip()
+    ):
+        raise ValueError("narrative change requires a concrete defect in the original")
 
 
 VALID_AUDIT_POLICIES = ("all", "risk_tiered")
@@ -918,7 +965,9 @@ def run_deep_proofread(
                     )},
                     'current': (trusted.get('translations') or {}).get(suggestion['lang'], ''),
                     'dialogue_evidence': _language_evidence(trusted.get('dialogue_evidence'), suggestion['lang']),
-                    'semantic_check_required': bool(trusted.get('dialogue_evidence')) or bool(trusted.get('name_semantic_check_required')) or any(
+                    **({'narrative_review_required': True} if trusted.get('narrative_review_required') else {}),
+                    'semantic_check_required': bool(trusted.get('narrative_review_required')) or bool(trusted.get('dialogue_evidence'))
+                    or bool(trusted.get('name_semantic_check_required')) or any(
                         'dialogue' in str(flag).lower() or 'idiom' in str(flag).lower()
                         for flag in (trusted.get('risk_flags') or [])
                     ),
@@ -929,6 +978,11 @@ def run_deep_proofread(
                 if (signature, fix['lang']) in whole_contexts:
                     fix['context'] = {'segment_context': fix['context'], **whole_contexts[(signature, fix['lang'])]}
                 fix['term_hits'] = _language_context(fix.get('term_hits') or [], fix['lang'], english_reference=True)
+                if fix.get('narrative_review_required'):
+                    for field in ('current', 'suggested'):
+                        hints = narrative_repair_hints(fix, fix['lang'], fix[field])
+                        if hints:
+                            fix[f'{field}_confirmed_defect_hints'] = hints
                 lang_fixes.append(fix)
 
             lang_decisions: list[dict[str, object]] = []

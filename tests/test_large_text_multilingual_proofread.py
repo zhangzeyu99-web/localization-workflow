@@ -875,6 +875,8 @@ class LargeTextMultilingualProofreadTests(unittest.TestCase):
             )
 
     def test_language_edit_only_rechecks_that_languages_related_scene(self) -> None:
+        from narrative_fixtures import narrative_receipts
+
         class KeepReviewer:
             checkpoint_identity = "language-isolated-reviewer"
 
@@ -897,8 +899,7 @@ class LargeTextMultilingualProofreadTests(unittest.TestCase):
                 self.cells.extend((row['cn'], row['lang']) for row in rows)
                 return [{'review_key': row['review_key'], 'lang': row['lang'], 'decision': 'ACCEPT',
                          'final': row['current'], 'reason': 'meaning preserved',
-                         'semantic_check': {'source_meaning': row['cn'], 'final_meaning': row['cn'],
-                                            'meaning_preserved': True, 'roles_preserved': True, 'tone_preserved': True}}
+                         **narrative_receipts(row)}
                         for row in rows]
 
         with tempfile.TemporaryDirectory() as tmp:

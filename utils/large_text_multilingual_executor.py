@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from utils.ai_checker import SHORT_TRANSLATION_REVIEW_POLICY
-from utils.localization_quality_policy import QUALITY_POLICY_VERSION, localization_quality_policy
+from utils.localization_quality_policy import NARRATIVE_REVIEW_POLICY, QUALITY_POLICY_VERSION, localization_quality_policy
 from utils.quality_harness_terms import is_fixed_glossary_seed
 from utils.relay_wire_integrity import has_literal_fragment, wire_markers_changed
 from utils.large_text_multilingual_runner import load_manifest, save_manifest
@@ -555,6 +555,10 @@ class OpenAICompatibleClient:
                 "{\"rows\":[{\"review_key\":...,\"lang\":...,\"status\":\"KEEP|FIX\","
                 "\"suggested\":...,\"reason\":...}]}."
                 + localization_quality_policy(target_langs)
+                + (NARRATIVE_REVIEW_POLICY
+                   + "Resolve each confirmed_defect_hints item against the actual wording; it cannot be KEEP "
+                   "while that defect remains. "
+                   if any(row.get("narrative_review_required") for row in rows) else "")
             ),
             {"target_languages": target_langs, "rows": rows},
             stage="review",
@@ -571,7 +575,7 @@ class OpenAICompatibleClient:
         legacy_keys = {key: runtime.keys(self.checkpoint_identity, 'blind', {'rows': [row]})[0]
                        for key, row in requested.items()} if runtime else {}
         text_keys = {
-            key: runtime.keys(self.checkpoint_identity, 'blind-text',
+            key: runtime.keys(self.checkpoint_identity, 'blind-narrative-text-v1' if row.get('narrative_review_required') else 'blind-text',
                               {'lang': key[1], 'text': str(row.get('text') or '')})[0]
             for key, row in requested.items()
         } if runtime else {}
@@ -580,17 +584,19 @@ class OpenAICompatibleClient:
                 cached = runtime.blind_readings.get(text_keys[key]) or runtime.blind_readings.get(legacy_keys[key])
                 if cached is not None:
                     readings[key] = {**cached, 'review_key': key[0], 'lang': key[1], 'text': requested[key]['text']}
-        # Deduplicate identical (lang, text) pairs within the same batch so blind reading is never duplicated.
-        pending_groups: dict[tuple[str, str], list[tuple[str, str]]] = {}
+        def signature(key, row):
+            return key[1], str(row.get('text') or ''), bool(row.get('narrative_review_required'))
+
+        pending_groups: dict[tuple[str, str, bool], list[tuple[str, str]]] = {}
         dedup_blind_rows: list[dict[str, object]] = []
         for key, row in requested.items():
             if key in readings:
                 continue
-            signature = (key[1], str(row.get('text') or ''))
-            if signature not in pending_groups:
-                pending_groups[signature] = []
+            group = signature(key, row)
+            if group not in pending_groups:
+                pending_groups[group] = []
                 dedup_blind_rows.append(row)
-            pending_groups[signature].append(key)
+            pending_groups[group].append(key)
         if dedup_blind_rows:
             blind = self._chat_json(
                 "Read these target-language sentences independently, without assuming an intended source. "
@@ -601,7 +607,14 @@ class OpenAICompatibleClient:
                 "what each modifier describes, and any named entity or place the wording implies. Describe "
                 "whether it reads naturally as a target-language name, without inventing a source meaning. "
                 "Return JSON {\"rows\":[{\"review_key\":...,"
-                "\"lang\":...,\"meaning\":...,\"predicate_object\":...,\"tone\":...}]}.",
+                "\"lang\":...,\"meaning\":...,\"predicate_object\":...,\"tone\":...}]}."
+                + (" For narrative_review_required=true, also return speech_act (for example an attempt "
+                   "or a promise of results), referents (state plausible ambiguous readings rather "
+                   "than guessing), referent_status ('clear' or 'ambiguous'), fluency ('natural' or "
+                   "'concrete_issue'), and a short fluency_reason. "
+                   "Judge the actual target wording as prose or spoken dialogue, not whether a different "
+                   "wording is possible. Flag clear awkwardness; do not penalize natural fragments."
+                   if any(row.get('narrative_review_required') for row in dedup_blind_rows) else ""),
                 {"rows": dedup_blind_rows},
                 stage="blind",
             )
@@ -617,13 +630,20 @@ class OpenAICompatibleClient:
                     for field in ("meaning", "predicate_object", "tone")
                 ):
                     raise ValueError("invalid blind semantic reading")
+                if dedup_requested[key].get('narrative_review_required') and (
+                    reading.get('fluency') not in ('natural', 'concrete_issue')
+                    or reading.get('referent_status') not in ('clear', 'ambiguous') or any(
+                        not isinstance(reading.get(field), str) or not reading[field].strip()
+                        for field in ('speech_act', 'referents', 'fluency_reason')
+                    )
+                ):
+                    raise ValueError("invalid narrative blind reading")
                 rep_readings[key] = reading
             if set(dedup_requested) != set(rep_readings):
                 raise ValueError("blind semantic reading key mismatch")
             to_save: dict[str, dict] = {}
             for rep_key, reading in rep_readings.items():
-                signature = (rep_key[1], str(dedup_requested[rep_key].get('text') or ''))
-                for member_key in pending_groups[signature]:
+                for member_key in pending_groups[signature(rep_key, dedup_requested[rep_key])]:
                     member_value = {
                         **reading,
                         'review_key': member_key[0],
@@ -698,6 +718,23 @@ class OpenAICompatibleClient:
                 "Keep reason concise: <=15 words naming the concrete audit verdict or defect; "
                 "keep semantic_check paraphrases crisp (<=20 words each)."
                 + localization_quality_policy([row.get('lang', '') for row in suggestions])
+                + (NARRATIVE_REVIEW_POLICY
+                   + " For narrative_review_required=true decide from the independent target reading "
+                   "as well as the source. Return narrative_check with target_text (exact final), "
+                   "speech_act_preserved, no_new_ambiguity and natural_target (booleans). If changing "
+                   "current, supply narrative_check.change_reason naming its concrete defect. If the "
+                   "blind reader flags fluency but the exact selected text is valid in context, give "
+                   "narrative_check.fluency_override_reason with that evidence. Preserve natural normal "
+                   "lines unchanged; use REVISE only for a necessary correction. ACCEPT must use the "
+                   "suggestion verbatim. When prior_audit is present and its final repairs the defect, "
+                   "keep it under the prior decision (REVISE if it differs from suggested). "
+                   "If the blind reading finds ambiguity, explain in narrative_check.referent_override_reason "
+                   "why it is also in the source or is resolved by supplied context. Never use this to "
+                   "accept a new plausible wrong reading. "
+                   "For REVERT return target_text evidence for current, not the rejected suggestion. "
+                   "Respect current/suggested_confirmed_defect_hints; do not select a target that still "
+                   "has the named defect. Report unresolved_issues if it cannot be repaired."
+                   if any(row.get('narrative_review_required') for row in suggestions) else "")
             ),
             {"suggestions": audit_input},
             stage="audit",
@@ -729,9 +766,13 @@ class OpenAICompatibleClient:
         def key(row):
             return str(row.get('review_key')), str(row.get('lang')).upper()
 
+        def blind_input(row, text):
+            return {'review_key': row['review_key'], 'lang': row['lang'], 'text': text,
+                    **({'narrative_review_required': True} if row.get('narrative_review_required') else {})}
+
         originals = {key(row): row for row in suggestions}
         readings = self._read_target_texts([
-            {'review_key': row['review_key'], 'lang': row['lang'], 'text': row['suggested']}
+            blind_input(row, row['suggested'])
             for row in suggestions if row.get('semantic_check_required')
         ])
         results = self._audit_with_readings(suggestions, readings)
@@ -750,7 +791,7 @@ class OpenAICompatibleClient:
             return results
         # Only changed cells get a second target-only reading and audit, not the whole batch.
         rereadings = self._read_target_texts([
-            {'review_key': row['review_key'], 'lang': row['lang'], 'text': row['prior_audit']['final']}
+            blind_input(row, row['prior_audit']['final'])
             for row in changed.values()
         ])
         rechecked = self._audit_with_readings(list(changed.values()), rereadings)

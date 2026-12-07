@@ -557,7 +557,22 @@
     {"source_mode":"en","translation_source":"Don't worry your pretty little head about it.","lang":"FR","target":"Ne te fais pas de souci pour ta jolie petite tête.","blocked":true},
     {"source_mode":"en","translation_source":"Don't worry your pretty little head about it.","lang":"FR","target":"Ne fatigue pas ta jolie petite tête avec ça.","blocked":false},
     {"source_mode":"en","translation_source":"Don't worry your pretty little head about it.","lang":"FR","target":"Ne te fais pas de souci pour ça.","blocked":false},
-    {"source_mode":"en","translation_source":"Don't worry about your head; the doctor checked it.","lang":"FR","target":"Ne te fais pas de souci pour ta tête ; le médecin l'a examinée.","blocked":false}
+    {"source_mode":"en","translation_source":"Don't worry about your head; the doctor checked it.","lang":"FR","target":"Ne te fais pas de souci pour ta tête ; le médecin l'a examinée.","blocked":false},
+    {"source_mode":"cn","translation_source":"你先休息，我们去给你找解药。","lang":"EN","target":"Rest for now. We'll find you an antidote.","blocked":true},
+    {"source_mode":"cn","translation_source":"你先休息，我们去给你找解药。","lang":"EN","target":"Rest for now. We'll look for an antidote.","blocked":false},
+    {"source_mode":"cn","translation_source":"我们会去找解药。","lang":"EN","target":"We'll find an antidote if we can.","blocked":false},
+    {"source_mode":"cn","translation_source":"我们一定会找到解药。","lang":"EN","target":"We'll find an antidote.","blocked":false},
+    {"source_mode":"cn","text_type":"对白","translation_source":"有人在门外埋伏，自称“灰狼”。","lang":"EN","target":"We saw someone calling himself Gray Wolf lurking outside.","blocked":true},
+    {"source_mode":"cn","text_type":"对白","translation_source":"有人在门外埋伏，自称“灰狼”。","lang":"EN","target":"Someone was lurking outside. He calls himself Gray Wolf.","blocked":false},
+    {"source_mode":"cn","text_type":"对白","translation_source":"有人在门外埋伏，自称“灰狼”。","lang":"ES","target":"Vimos a alguien que se hace llamar Lobo Gris acechando afuera.","blocked":true},
+    {"source_mode":"cn","text_type":"对白","translation_source":"有人在门外埋伏，自称“灰狼”。","lang":"ES","target":"Vimos a alguien al acecho afuera. Se hace llamar Lobo Gris.","blocked":false},
+    {"source_mode":"cn","text_type":"对白","translation_source":"有人在门外埋伏，自称“灰狼”。","lang":"PT","target":"Vimos alguém que se autodenomina Lobo Cinzento à espreita do lado de fora.","blocked":true},
+    {"source_mode":"cn","text_type":"对白","translation_source":"有人在门外埋伏，自称“灰狼”。","lang":"PT","target":"Vimos alguém à espreita lá fora. Ele se diz o Lobo Cinzento.","blocked":false},
+    {"source_mode":"cn","text_type":"对白","translation_source":"我浑身无力。","lang":"ES","target":"Siento todo el cuerpo sin fuerzas.","blocked":true},
+    {"source_mode":"cn","text_type":"对白","translation_source":"我浑身无力。","lang":"ES","target":"Me siento sin fuerzas.","blocked":false},
+    {"source_mode":"cn","text_type":"对白","translation_source":"我浑身无力。","lang":"PT","target":"Sinto meu corpo todo sem forças.","blocked":true},
+    {"source_mode":"cn","text_type":"对白","translation_source":"我浑身无力。","lang":"PT","target":"Estou sem forças.","blocked":false},
+    {"source_mode":"cn","text_type":"档案专名","translation_source":"灰狼埋伏计划","lang":"EN","target":"Gray Wolf Ambush Plan","blocked":false}
   ],
   "strict_term_category_cases": [
     {"category": "角色", "required": true},
