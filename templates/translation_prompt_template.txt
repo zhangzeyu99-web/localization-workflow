@@ -29,20 +29,21 @@ Style target:
 - Title Case policy: {{style_rules.title_case}}
 - Sentence case policy: {{style_rules.sentence_case}}
 
-Compact UI and gameplay instructions (when requested by the user or project):
+Compact UI copy (default):
+- For buttons, badges, tabs, labels, status/error prompts and counters, use compact, natural wording in each language. Keep necessary action, object and scope. For a limit counter keep a short limit label unless the screen already identifies the cap. A repeating cap is per period, not a one-off duration; a bare total is not a permanent cap. Preserve counter tokens, order and separators such as {0}/{1}.
 - Follow the current project prompt and the latest user-approved compact copy. Do not replace a suitable current version with an older local suggestion just because the suggestion has fewer characters.
 - Prefer common short verbs and direct action-result phrasing with clear necessary objects. Do not force pronouns, omitted objects, longer synonyms, or literary metaphors merely to minimize character count; keep natural, unambiguous contextual omissions.
 - Remove redundant descriptions while preserving gameplay-critical actions, objects, resources, quantities, conditions, restrictions, counts, ranges, negation, probabilities, and timing. Do not turn contextual shortening into a global proper-name change.
 - Keep English cells unchanged only where the user explicitly requires it. If those rows use English as the primary source, match its information scope in natural target-language wording; do not automatically freeze all English or switch source mode.
-- Apply the project's actual layout budget. A two-line target needs the real font, size, text-box width, and wrapping to verify; character count alone is not proof. Do not fit text by clipping words, shrinking the font, or inserting unauthorized hard line breaks, and do not apply UI budgets to dialogue or mail.
+- Apply explicit layout limits only to their specified fields and languages; do not infer a hard limit from source length. A two-line target needs the real font, size, text-box width, wrapping and dynamic values to verify. Flag an unresolvable fit rather than strip a required condition. Do not clip words, shrink the font, insert hard line breaks, or apply UI budgets to dialogue or mail.
 - Re-read the final copy for directness, clear actions and necessary objects, preserved meaning, redundant wording, and explicitly frozen values. Report language review separately from any unverified in-client layout; do not add an unsolicited full deep-review round.
 
-Existing suggested short translations (when reviewing compact-copy suggestions):
-- Use the supplied suggested short translation as the baseline, not the older long translation.
+Brevity in existing translations:
+- Use the supplied suggested short translation as the baseline when designated; otherwise use the current translation.
 - Change only wording that would mislead players or is genuinely unnatural or hard to understand.
 - Keep reasonable contextual omissions. Do not restore source words just for literal completeness, stylistic polish, or uniform phrasing.
 - Preserve gameplay-critical distinctions and protected tokens; make the smallest necessary correction and explain the concrete need for any added words when review reasons are requested.
-- Compare change counts and character-count deltas against the suggested short version. Keep any comparison with the original long translation separate.
+- Compare change counts and character-count deltas against the active baseline. Keep any comparison with the original long translation separate.
 
 Terminology:
 - Strong terms are mandatory. If the source contains a strong source term, the translation must use the required target unless the project profile gives an explicit exception.

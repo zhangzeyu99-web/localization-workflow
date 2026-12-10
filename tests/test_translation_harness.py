@@ -168,6 +168,8 @@ class TranslationHarnessTests(unittest.TestCase):
             self.assertEqual(len(rows), 3)
             self.assertEqual(rows[0]["current_target"], SRC_CLAIM)
             self.assertEqual(rows[0]["text_type"], "ui_short")
+            self.assertIn("buttons, badges, tabs", rows[0]["language_quality_policy"])
+            self.assertIn("do not infer one from source length", rows[2]["language_quality_policy"])
             self.assertEqual(rows[1]["placeholders"], ["{0}"])
             self.assertIn("Survival Road", [term["target"] for term in rows[1]["term_hits"]])
             self.assertIn("[size=80]", rows[2]["tags"])

@@ -75,8 +75,26 @@ class IdentifiedClient(FakeClient):
 
 
 class LargeTextMultilingualExecutorTests(unittest.TestCase):
-    def test_existing_short_copy_policy_reaches_review_and_audit_transport(self) -> None:
+    def test_short_copy_policy_reaches_translate_review_and_audit_transport(self) -> None:
         client = OpenAICompatibleClient.__new__(OpenAICompatibleClient)
+        inputs = [
+            {"request_key": "badge", "cn": "额外奖励", "context": {"text_type": "badge"}},
+            {"request_key": "mail", "cn": "赛季结束后发放奖励。", "context": {"text_type": "standalone mail"}},
+        ]
+        targets = [
+            {"request_key": "badge", "translations": {"ES": "Bono"}},
+            {"request_key": "mail", "translations": {"ES": "Recibirás las recompensas al final de la temporada."}},
+        ]
+        with patch.object(client, "_chat_json", return_value={"rows": targets}) as chat:
+            self.assertEqual(client.translate_batch(inputs, ["ES"]), targets)
+            system, payload = chat.call_args.args
+            self.assertIn("buttons, badges, tabs", system)
+            self.assertIn("do not apply UI budgets to dialogue or mail", system)
+            self.assertIn("do not infer one from source length", system)
+            self.assertIn("as per period, not as a one-off duration", system)
+            self.assertIn("a bare total does not mean a permanent cap", system)
+            self.assertEqual(payload, {"target_languages": ["ES"], "rows": inputs})
+
         rows = [{"review_key": "ui-1", "cn": "当前暂无奖励可领取",
                  "translations": {"EN": "No rewards"}, "context": "Concise reward-panel label"}]
         review = {"review_key": "ui-1", "lang": "EN", "status": "KEEP",
@@ -84,6 +102,7 @@ class LargeTextMultilingualExecutorTests(unittest.TestCase):
         with patch.object(client, "_chat_json", return_value={"rows": [review]}) as chat:
             self.assertEqual(client.review_batch(rows, ["EN"]), [review])
             system, payload = chat.call_args.args
+            self.assertIn("otherwise use the current translation", system)
             self.assertIn("existing suggested short translation", system)
             self.assertIn("reasonable contextual omissions", system)
             self.assertIn("against the supplied short version", system)
@@ -97,6 +116,7 @@ class LargeTextMultilingualExecutorTests(unittest.TestCase):
         with patch.object(client, "_chat_json", return_value={"rows": [decision]}) as chat:
             actual = client.audit_batch([suggestion])
             system, payload = chat.call_args.args
+            self.assertIn("accurate, natural short copy unchanged", system)
             self.assertIn("existing suggested short translation", system)
             self.assertIn("REVERT expansions", system)
             self.assertEqual(payload["suggestions"][0]["current"], "No rewards")

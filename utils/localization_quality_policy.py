@@ -23,6 +23,21 @@ SOURCE_REVIEW_POLICY = (
     "for scoped glossary correction, rather than silently retaining the error or renaming it.\n"
 )
 
+UI_BREVITY_POLICY = (
+    "For new text and necessary fixes, default to compact, natural wording for clear UI roles: "
+    "buttons, badges, tabs, labels, status/error prompts, and counters. Keep necessary actions, "
+    "objects, scope, counts, and counter token order and separators. For a limit counter, keep a "
+    "short limit label unless the visible UI already identifies it as a cap. Express a repeating "
+    "limit as per period, not as a one-off duration; a bare total does not mean a permanent cap. "
+    "Only omit information that is redundant or already clear from verified context. Use approved or established game "
+    "shorthand only when clear in the target language. In prose, remove filler while preserving "
+    "rules and voice; do not apply UI budgets to dialogue or mail. Use explicit hard limits only "
+    "for their assigned fields and languages; do not infer one from source length. Never clip "
+    "words, drop necessary meaning, or change protected syntax to fit. In review, use the supplied "
+    "short suggestion as the baseline if specified, otherwise use the current translation. Keep "
+    "accurate, natural short copy unchanged unless there is a concrete defect.\n"
+)
+
 VIETNAMESE_REVIEW_POLICY = (
     "Vietnamese: use the project's approved Vietnamese glossary and reviewed complete sentences. "
     "Prefer natural mobile-game usage and concise condition-action-effect descriptions. "
@@ -41,7 +56,9 @@ def localization_quality_policy(languages) -> str:
     if isinstance(languages, str):
         languages = [languages]
     normalized = {str(lang).strip().lower().replace('_', '-').split('-')[0] for lang in languages}
-    return SOURCE_REVIEW_POLICY + (VIETNAMESE_REVIEW_POLICY if normalized & {'vi', 'vn', 'vie', 'vietnamese'} else '')
+    return SOURCE_REVIEW_POLICY + UI_BREVITY_POLICY + (
+        VIETNAMESE_REVIEW_POLICY if normalized & {'vi', 'vn', 'vie', 'vietnamese'} else ''
+    )
 
 
 def requires_name_semantic_check(row: dict) -> bool:
