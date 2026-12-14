@@ -26,6 +26,7 @@ from utils.ai_checker import SHORT_TRANSLATION_REVIEW_POLICY
 from utils.localization_quality_policy import QUALITY_POLICY_VERSION, localization_quality_policy
 from utils.quality_harness_terms import is_fixed_glossary_seed
 from utils.relay_wire_integrity import has_literal_fragment, wire_markers_changed
+from utils.review_ui_budget import review_payload
 from utils.large_text_multilingual_runner import load_manifest, save_manifest
 from utils.workflow_progress import update_progress
 from utils.structured_text_template import (
@@ -425,8 +426,10 @@ class OpenAICompatibleClient:
         raise urllib.error.HTTPError(url, resp.status, resp.reason, resp.headers, io.BytesIO(raw))
 
     def _chat_json(self, system: str, user_payload: dict[str, object], *, stage: str = "chat") -> object:
-        raw_user_chars = len(json.dumps(user_payload, ensure_ascii=False))
-        compact, used_shared, used_fragments = _prepare_wire_payload(user_payload)
+        wire_payload, guidance = review_payload(user_payload, stage)
+        system += guidance
+        raw_user_chars = len(json.dumps(wire_payload, ensure_ascii=False))
+        compact, used_shared, used_fragments = _prepare_wire_payload(wire_payload)
         compact_user_json = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
         if hasattr(self.runtime, "note_wire_compression"):
             self.runtime.note_wire_compression(raw_user_chars, len(compact_user_json))

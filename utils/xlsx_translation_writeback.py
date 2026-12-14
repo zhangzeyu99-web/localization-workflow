@@ -16,7 +16,7 @@ from xml.sax.saxutils import escape
 from openpyxl import load_workbook
 from openpyxl.utils import get_column_letter
 
-from utils.language_config import SOURCE_HEADERS, normalize_language_code, target_header_candidates
+from utils.language_config import SOURCE_HEADERS, normalize_language_code, target_header_candidates, workbook_headers
 
 
 MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -61,7 +61,7 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
 
 
 def _headers(sheet: Any) -> list[str]:
-    return [str(cell.value or "").strip().lower() for cell in sheet[1]]
+    return workbook_headers((cell.value for cell in sheet[1]), sheet=sheet)
 
 
 def _find_source_column(headers: list[str]) -> int:
@@ -73,22 +73,17 @@ def _find_source_column(headers: list[str]) -> int:
 
 
 def _target_columns(headers: list[str], target_langs: list[str]) -> dict[str, int]:
-    id_column = next((index for index, header in enumerate(headers) if header in {"id", "key"}), None)
     result: dict[str, int] = {}
     for raw_lang in target_langs:
         lang = str(raw_lang).upper()
         candidates = target_header_candidates(normalize_language_code(lang))
-        index = next(
-            (
-                index
-                for index, header in enumerate(headers)
-                if index != id_column and header in candidates
-            ),
-            None,
-        )
-        if index is None:
+        matches = [i for i, header in enumerate(headers)
+                   if header not in {"id", "key", "索引id"} and header in candidates]
+        if not matches:
             raise ValueError(f"missing target language column: {lang}")
-        result[lang] = index + 1
+        if len(matches) != 1 or matches[0] + 1 in result.values():
+            raise ValueError(f"ambiguous target language column: {lang}")
+        result[lang] = matches[0] + 1
     return result
 
 
@@ -261,6 +256,7 @@ def write_translation_workbooks(
     cache_jsonl: Path,
     target_langs: list[str],
     output_dir: Path,
+    fill_blanks_only: bool = False,
 ) -> WritebackResult:
     output_dir = output_dir.resolve()
     sources = {source.resolve() for source in inputs}
@@ -271,7 +267,8 @@ def write_translation_workbooks(
     with tempfile.TemporaryDirectory(prefix='.translation-stage-', dir=output_dir.parent) as directory:
         staged = Path(directory) / 'ready'
         result = _write_translation_workbooks(inputs=inputs, cache_jsonl=cache_jsonl,
-                                              target_langs=target_langs, output_dir=staged)
+                                              target_langs=target_langs, output_dir=staged,
+                                              fill_blanks_only=fill_blanks_only)
         if output_dir.exists():
             if not output_dir.is_dir() or any(output_dir.iterdir()):
                 raise FileExistsError(f'output directory is not empty: {output_dir}')
@@ -283,6 +280,7 @@ def write_translation_workbooks(
 
 def _write_translation_workbooks(
     *, inputs: list[Path], cache_jsonl: Path, target_langs: list[str], output_dir: Path,
+    fill_blanks_only: bool = False,
 ) -> WritebackResult:
     target_langs = [str(lang).upper() for lang in target_langs]
     cache_rows = _read_jsonl(cache_jsonl)
@@ -317,7 +315,7 @@ def _write_translation_workbooks(
                     headers = _headers(sheet)
                     max_rows_by_sheet[sheet_name] = sheet.max_row
                     id_column = next(
-                        (index + 1 for index, header in enumerate(headers) if header in {"id", "key"}),
+                        (index + 1 for index, header in enumerate(headers) if header in {"id", "key", "索引id"}),
                         None,
                     )
                     columns_by_sheet[sheet_name] = (
@@ -358,6 +356,12 @@ def _write_translation_workbooks(
                         raise ValueError(
                             f"blank target translation: {name}:{sheet_name}!R{row_number}:{lang}"
                         )
+                    if fill_blanks_only:
+                        original = sheet.cell(row=row_number, column=target_columns[lang])
+                        if original.value not in (None, ""):
+                            if original.data_type == "f" or original.value != target:
+                                raise ValueError(f"protected target changed: {expected_key}:{lang}")
+                            continue
                     changes_by_sheet[sheet_name].append(
                         (row_number, target_columns[lang], target)
                     )
@@ -379,21 +383,61 @@ def _write_translation_workbooks(
     )
 
 
+def _verify_protected_cells(source: Path, result: Any, allowed: dict, issues: list) -> int:
+    """Compare all workbook values and formulas outside the explicitly writable addresses."""
+    original = load_workbook(source, read_only=False, data_only=False)
+    checked = 0
+    try:
+        if original.sheetnames != result.sheetnames:
+            issues.append({"type": "sheet_order_mismatch", "key": source.name, "lang": ""})
+        for before in original.worksheets:
+            if before.title not in result.sheetnames:
+                continue
+            after = result[before.title]
+            excluded = allowed.get((source.name, before.title), set())
+            # Iterate sparse addresses, not a full rectangle inflated by distant style cells.
+            for address in before._cells.keys() | after._cells.keys():
+                if address in excluded:
+                    continue
+                old, new = before._cells.get(address), after._cells.get(address)
+                checked += 1
+                if (getattr(old, 'value', None) != getattr(new, 'value', None)
+                        or (old is not None and old.value is not None and old.data_type != new.data_type)):
+                    row, col = address
+                    issues.append({"type": "protected_cell_changed",
+                                   "key": f"{source.name}:{before.title}!{get_column_letter(col)}{row}", "lang": ""})
+    finally:
+        original.close()
+    return checked
+
+
 def verify_translation_cache(
     delivery_dir: Path,
     cache_jsonl: Path,
     target_langs: list[str],
+    *, inputs: list[Path] | None = None,
 ) -> dict[str, Any]:
     target_langs = [str(lang).upper() for lang in target_langs]
     rows = _read_jsonl(cache_jsonl)
     workbooks: dict[str, Any] = {}
     columns: dict[tuple[str, str], tuple[int | None, int, dict[str, int]]] = {}
     issues: list[dict[str, str]] = []
+    allowed = defaultdict(set)
+    protected_count = 0
+    if not rows or not target_langs:
+        issues.append({"type": "empty_cache_readback", "key": cache_jsonl.name, "lang": ""})
+    originals = {path.name: path for path in inputs or []}
+    if inputs is not None and (len(originals) != len(inputs) or not originals):
+        raise ValueError("readback requires unique input workbooks")
     try:
         for row in rows:
             name = str(row.get("source_file") or "")
+            if Path(name).name != name or not name or (inputs is not None and name not in originals):
+                raise ValueError(f"unexpected cache workbook: {name}")
             sheet_name = str(row.get("sheet") or "")
             row_number = int(row["row"])
+            if row_number < 2:
+                raise ValueError(f"invalid cache row: {name}:{sheet_name}!R{row_number}")
             if name not in workbooks:
                 path = delivery_dir / name
                 if not path.exists():
@@ -411,7 +455,7 @@ def verify_translation_cache(
             if column_key not in columns:
                 headers = _headers(sheet)
                 id_column = next(
-                    (index + 1 for index, header in enumerate(headers) if header in {"id", "key"}),
+                    (index + 1 for index, header in enumerate(headers) if header in {"id", "key", "索引id"}),
                     None,
                 )
                 columns[column_key] = (
@@ -434,18 +478,31 @@ def verify_translation_cache(
                 issues.append({"type": "source_value_mismatch", "key": expected_key, "lang": ""})
             translations = row.get("translations") or {}
             for lang in target_langs:
-                current = sheet.cell(row=row_number, column=target_columns[lang]).value
+                address = (row_number, target_columns[lang])
+                if address in allowed[column_key]:
+                    issues.append({"type": "duplicate_cache_target", "key": expected_key, "lang": lang})
+                allowed[column_key].add(address)
+                current = sheet.cell(*address)
                 expected = str(translations.get(lang) or "")
-                if str(current or "") != expected:
+                if not expected.strip() or current.data_type != "s" or current.value != expected:
                     issues.append(
                         {"type": "translation_value_mismatch", "key": expected_key, "lang": lang}
                     )
+        for name, path in originals.items():
+            if name not in workbooks:
+                if not (delivery_dir / name).is_file():
+                    issues.append({"type": "output_file_missing", "key": name, "lang": ""})
+                    continue
+                workbooks[name] = load_workbook(delivery_dir / name, data_only=False)
+            protected_count += _verify_protected_cells(path, workbooks[name], allowed, issues)
     finally:
         for workbook in workbooks.values():
             workbook.close()
     return {
         "cache_jsonl": str(cache_jsonl),
         "checked_rows": len(rows),
+        "checked_target_cells": sum(map(len, allowed.values())),
+        "checked_protected_cells": protected_count if inputs is not None else None,
         "target_languages": target_langs,
         "hard_blockers": len(issues),
         "issues": issues,

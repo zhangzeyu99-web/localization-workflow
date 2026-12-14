@@ -1,5 +1,9 @@
 # AGENTS.md
 
+## 短控件与分批收尾
+
+首校、二审沿用正式 UI 长度口径，软提示不当硬限，超限不截断机制。先核实完整道具名，再查独立人名。双 ID、印尼语 id 用标准表头解析，歧义不猜写。单页中文主源分批只补空时，使用 V2 的 `stage-order` 做本地组装和 Excel 读回；候选不代替项目验收或发布授权。详见 `docs/LARGE_TEXT_MULTILINGUAL_WORKFLOW_V2.md`。
+
 ## 稳定中转 API 执行
 
 大文本 V2 的翻译、逐句校对及独立二审统一走中转 API，不启动 Codex subagent，也不在失败时自动转回订阅通道。执行 `docs/RELAY_STABLE_EXECUTION.md`：总并发默认4、硬上限5；已有译文用 `--task-mode review`，不先清空或重译。所有角色共用限流、持久化请求预算、逐格 checkpoint 和全任务锁；成功格不重发，未决问题仍阻断交付。使用 `resume`/`status` 续跑和看状态，不靠重复整批启动恢复。

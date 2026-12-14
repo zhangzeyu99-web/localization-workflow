@@ -154,7 +154,7 @@ LANGUAGE_OUTPUT_SUFFIX = {
 LANGUAGE_TARGET_HEADERS = {
     "en": ("en", "english", "英语", "英文"),
     "th": ("th", "thai", "泰语", "泰文"),
-    "vi": ("vi", "vie", "vietnamese", "越南语", "越南文"),
+    "vi": ("vi", "vn", "vie", "vietnamese", "越南语", "越南文"),
     "idn": ("id", "idn", "indonesian", "bahasa indonesia", "印尼", "印尼语", "印度尼西亚语"),
     "fr": ("fr", "french", "法语", "法文"),
     "de": ("de", "german", "德语", "德文"),
@@ -233,6 +233,61 @@ def all_language_target_headers() -> set[str]:
     for headers in LANGUAGE_TARGET_HEADERS.values():
         values.extend(headers)
     return _normalize_headers(values)
+
+
+def _technical_key(value: object) -> bool:
+    return (isinstance(value, str) and not value.startswith("=") and not value.isdecimal()
+            and not any(c.isspace() for c in value) and any(c in "_-" or c.isdigit() for c in value))
+
+
+def workbook_headers(values: Iterable[object], *, sheet=None) -> list[str]:
+    """Resolve ID collisions before folding case. Never relabel the user workbook."""
+    raw = [str(value or "").strip() for value in values]
+    headers = [v.lower() for v in raw]
+    keys = [i for i, v in enumerate(headers) if v in {"id", "key", "索引id"}]
+    if len(keys) < 2 or "id" not in headers:
+        return headers
+    source = next((i for i, v in enumerate(headers) if v in SOURCE_HEADERS), None)
+    if source is None:
+        return headers
+    ambiguous = ValueError("ambiguous ID columns: distinguish business ID, sequence and IDN")
+    if len(keys) != 2:
+        raise ambiguous
+    first, second = keys
+    languages = all_language_target_headers() - {"id"}
+    if (first < source < second and raw[second] == "id" and raw[first] != "id"
+            and any(v in languages for v in headers[source + 1:])):
+        if any(v in target_header_candidates("idn") - {"id"} for v in headers):
+            raise ambiguous
+        if sheet is not None:
+            data = sheet.iter_rows(min_row=2, min_col=second + 1, max_col=second + 1, values_only=True)
+            if any(_technical_key(v) and "_" in v for (v,) in data):
+                raise ambiguous
+        headers[second] = "idn"
+    elif (sheet is not None and first == 0 and source == 1 and second > 2
+          and raw[first] == raw[second] == "ID" and all(h in languages for h in headers[2:second])):
+        # A serial alone proves nothing. Older SEA exports also label Indonesian "ID".
+        keys_right = []
+        serial = True
+        for row in sheet.iter_rows(min_row=2, values_only=True):
+            if not any(v is not None and v != "" for v in row):
+                continue
+            serial &= str(row[first]) == str(len(keys_right) + 1)
+            keys_right.append(row[second] if second < len(row) else None)
+        if (keys_right and serial and all(_technical_key(k) for k in keys_right)
+                and len(set(keys_right)) == len(keys_right)):
+            headers[first] = "sequence"
+        elif ({"th", "vi"} <= set(headers[2:second]) and second == len(headers) - 1
+              and not set(headers) & (target_header_candidates("idn") - {"id"})
+              and any(isinstance(k, str) and " " in k.strip() for k in keys_right)
+              and all(k in (None, "") or isinstance(k, str) and "_" not in k and not k.startswith("=")
+                      for k in keys_right)):
+            headers[second] = "idn"
+        else:
+            raise ambiguous
+    else:
+        raise ambiguous
+    return headers
 
 
 def _normalize_headers(headers: Iterable[str]) -> set[str]:

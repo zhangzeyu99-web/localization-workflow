@@ -35,6 +35,7 @@ from utils.language_config import SUPPORTED_TRANSLATION_LANGUAGES
 from utils.localization_quality_policy import requires_name_semantic_check
 from utils.quality_harness_terms import is_fixed_glossary_seed
 from utils.relay_wire_integrity import wire_markers_changed
+from utils.review_ui_budget import validate_review_length
 from utils.structured_text_template import (
     ParsedTemplate,
     ReviewSlot,
@@ -460,6 +461,7 @@ def _validate_suggestions(
         integrity = json_structure_issues(source, suggested)
         if integrity:
             raise ValueError(f"review suggestion JSON integrity failed: {integrity}")
+        validate_review_length(trusted, row["lang"], current, suggested)
         validated.append(
             {
                 "review_key": str(row["review_key"]),
@@ -513,6 +515,7 @@ def _validate_audit(
         integrity = json_structure_issues(source, selected)
         if integrity:
             raise ValueError(f"audit {decision} JSON integrity failed: {integrity}")
+        validate_review_length(fix, row["lang"], fix.get("current", fix.get("original", "")), selected)
         if fix.get('status') == 'KEEP' and decision == 'REVERT':
             raise ValueError('A KEEP audit must ACCEPT the current target or REVISE it; REVERT is unresolved')
         if is_fixed_glossary_seed(fix) and selected != str(fix.get('current') or ''):

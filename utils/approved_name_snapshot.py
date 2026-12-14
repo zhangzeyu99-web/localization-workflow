@@ -31,8 +31,8 @@ def load_snapshot(path: Path, target_langs: list[str]) -> list[dict]:
 
 def build_snapshot(*, term_base: Path | None, names_workbook: Path, sheet_name: str,
                    name_rows: list[int], target_langs: list[str], output: Path) -> dict:
-    from utils.large_text_multilingual_pack import _load_terms, _normalize_headers, _find_header, _language_columns
-    from utils.language_config import SOURCE_HEADERS, target_header_candidates
+    from utils.large_text_multilingual_pack import _load_terms, _find_header, _language_columns
+    from utils.language_config import SOURCE_HEADERS, target_header_candidates, workbook_headers
 
     if not name_rows or len(name_rows) != len(set(name_rows)) or min(name_rows) < 2:
         raise ValueError("explicit unique name rows after the header are required")
@@ -48,7 +48,7 @@ def build_snapshot(*, term_base: Path | None, names_workbook: Path, sheet_name: 
         if sheet.max_row == 1 and sheet.max_column == 1:
             sheet.reset_dimensions()
         iterator = sheet.iter_rows(values_only=True)
-        headers = _normalize_headers(next(iterator, ()))
+        headers = workbook_headers(next(iterator, ()), sheet=sheet)
         source_col = _find_header(headers, {h.lower() for h in SOURCE_HEADERS})
         english_col = _find_header(headers, target_header_candidates("en"))
         id_col = _find_header(headers, {"id", "key", "索引id"})

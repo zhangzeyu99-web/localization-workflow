@@ -10,7 +10,9 @@ from typing import Any, Iterable
 
 from openpyxl import load_workbook
 
-from utils.language_config import SOURCE_HEADERS, normalize_language_code, target_header_candidates, variant_header_candidates
+from utils.language_config import (
+    SOURCE_HEADERS, normalize_language_code, target_header_candidates, variant_header_candidates, workbook_headers,
+)
 from utils.large_text_multilingual_gate import protected_tokens
 from utils.quality_harness_terms import (
     CHARACTER_NAME_CATEGORIES, _split_term_variants, name_category_from_note, term_enforcement_kind,
@@ -49,10 +51,6 @@ def _write_jsonl(path: Path, rows: Iterable[dict[str, Any]]) -> None:
     )
 
 
-def _normalize_headers(values: tuple[Any, ...]) -> list[str]:
-    return [str(value or "").strip().lower() for value in values]
-
-
 def _reset_stale_dimensions(sheet: Any) -> None:
     if sheet.max_row == 1 and sheet.max_column == 1 and hasattr(sheet, "reset_dimensions"):
         sheet.reset_dimensions()
@@ -60,6 +58,10 @@ def _reset_stale_dimensions(sheet: Any) -> None:
 
 def _find_header(headers: list[str], candidates: set[str]) -> int | None:
     return next((index for index, header in enumerate(headers) if header in candidates), None)
+
+
+class _MissingLanguageColumn(ValueError):
+    """An unrelated reference sheet may lack a requested locale. Ambiguity is fatal."""
 
 
 def _language_columns(
@@ -73,13 +75,13 @@ def _language_columns(
     for raw_lang in target_langs:
         lang = normalize_language_code(raw_lang)
         candidates = target_header_candidates(lang)
-        column = next(
-            (index for index, header in enumerate(headers) if index not in excluded_columns and header in candidates),
-            None,
-        )
-        if column is None:
-            raise ValueError(f"missing target language column: {raw_lang}")
-        columns[str(raw_lang).upper()] = column
+        matches = [i for i, header in enumerate(headers) if i not in excluded_columns
+                   and header not in {"id", "key", "索引id"} and header in candidates]
+        if not matches:
+            raise _MissingLanguageColumn(f"missing target language column: {raw_lang}")
+        if len(matches) != 1 or matches[0] in columns.values():
+            raise ValueError(f"ambiguous target language column: {raw_lang}")
+        columns[str(raw_lang).upper()] = matches[0]
     return columns
 
 
@@ -101,7 +103,7 @@ def _load_terms(path: Path | None, target_langs: list[str]) -> list[dict[str, An
             _reset_stale_dimensions(sheet)
             iterator = sheet.iter_rows(values_only=True)
             first = next(iterator, ())
-            headers = _normalize_headers(first)
+            headers = workbook_headers(first, sheet=sheet)
             id_col = _find_header(headers, {"id", "key", "索引id"})
             source_col = _find_header(headers, {header.lower() for header in SOURCE_HEADERS})
             category_col = _find_header(headers, TERM_CATEGORY_HEADERS)
@@ -115,7 +117,7 @@ def _load_terms(path: Path | None, target_langs: list[str]) -> list[dict[str, An
                     target_langs,
                     excluded_columns={id_col} if id_col is not None else set(),
                 )
-            except ValueError:
+            except _MissingLanguageColumn:
                 continue
             variant_columns = {lang: _find_header(headers, variant_header_candidates(lang))
                                for lang in language_columns}
@@ -173,7 +175,7 @@ def _load_history(history_dirs: list[Path], target_langs: list[str]) -> dict[str
                     _reset_stale_dimensions(sheet)
                     iterator = sheet.iter_rows(values_only=True)
                     first = next(iterator, ())
-                    headers = _normalize_headers(first)
+                    headers = workbook_headers(first, sheet=sheet)
                     id_col = _find_header(headers, {"id", "key", "索引id"})
                     source_col = _find_header(headers, {header.lower() for header in SOURCE_HEADERS})
                     if source_col is None:
@@ -184,7 +186,7 @@ def _load_history(history_dirs: list[Path], target_langs: list[str]) -> dict[str
                             target_langs,
                             excluded_columns={id_col} if id_col is not None else set(),
                         )
-                    except ValueError:
+                    except _MissingLanguageColumn:
                         continue
                     for values in iterator:
                         source = values[source_col] if source_col < len(values) else None
@@ -221,14 +223,20 @@ def _term_hits(text: str, terms: list[dict[str, Any]], limit: int = 12, *, sourc
             continue
         if len(source) < 2 and source != text:
             continue
+        if not source or source not in text:
+            continue
+        # Keep the normal first-hit policy for ordinary vocabulary. Character
+        # names may have a separate mention after the longer item name.
         start = text.find(source)
+        while start >= 0:
+            end = start + len(source)
+            if not any(start < right and end > left for left, right in occupied):
+                break
+            start = text.find(source, end) if term.get("strict") else -1
         if start < 0:
             continue
-        end = start + len(source)
-        if any(start < used_end and end > used_start for used_start, used_end in occupied):
-            continue
         hits.append(term)
-        occupied.append((start, end))
+        occupied.extend(match.span() for match in re.finditer(re.escape(source), text))
         if len(hits) >= limit:
             break
     return hits
@@ -300,7 +308,7 @@ def prepare_pack(
                 _reset_stale_dimensions(sheet)
                 iterator = sheet.iter_rows(values_only=True)
                 first = next(iterator, ())
-                headers = _normalize_headers(first)
+                headers = workbook_headers(first, sheet=sheet)
                 id_col = _find_header(headers, {"id", "key", "索引id"})
                 source_col = _find_header(headers, {header.lower() for header in SOURCE_HEADERS})
                 text_type_col = _find_header(headers, {"文本类型", "文案类型", "text_type", "texttype"})

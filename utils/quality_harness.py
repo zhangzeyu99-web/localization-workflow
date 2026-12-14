@@ -293,7 +293,8 @@ def scan_workbook(
                 if not _should_skip_term_checks(source):
                     row_issues.extend(_check_terms(row_id, source, target, strong_term_lookup, lang=lang))
                     row_issues.extend(_check_terms(row_id, source, target, soft_term_lookup, soft=True, lang=lang))
-                    row_issues.extend(_check_person_name_terms(row_id, source, target, person_name_terms, lang=lang))
+                    row_issues.extend(_check_person_name_terms(
+                        row_id, source, target, person_name_terms, lang=lang, strong_terms=strong_term_lookup))
                 for issue in row_issues:
                     result.issue_counts[issue.check_type] += 1
                     if issue.check_type in fail_set:

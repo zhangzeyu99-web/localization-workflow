@@ -19,6 +19,7 @@ from utils.language_config import (
     normalize_language_code,
     target_header_candidates,
     variant_header_candidates,
+    workbook_headers,
 )
 from utils.name_policy import classify_name_type
 from utils.term_checker import is_exact_term_metadata
@@ -416,14 +417,13 @@ def _collect_term_context(
 
 def _collect_terms_from_workbook(workbook, add, all_sheets: bool = False, lang: str = 'en') -> None:
     lang = normalize_language_code(lang)
-    target_candidates = target_header_candidates(lang, include_generic=True)
     variant_candidates = variant_header_candidates(lang)
     language_headers = all_language_target_headers()
     for ws in workbook.worksheets:
         is_glossary_sheet = _is_glossary_sheet(ws)
-        header = [str(value or '').strip().lower() for value in next(ws.iter_rows(min_row=1, max_row=1, values_only=True), ())]
+        header = workbook_headers(next(ws.iter_rows(min_row=1, max_row=1, values_only=True), ()), sheet=ws)
         cn_idx = _find_header(header, set(SOURCE_HEADERS))
-        target_idx = _find_header(header, target_candidates)
+        target_idx = _target_header(header, lang)
         variant_idx = _find_header(header, variant_candidates)
         category_idx = _find_header(header, {'分类', '类别', 'category', 'type', 'tag', 'tags'})
         note_idx = _find_header(header, {'备注', 'note', 'notes'})
@@ -457,7 +457,7 @@ def _collect_terms_from_workbook(workbook, add, all_sheets: bool = False, lang: 
             raw_variants = row[variant_idx] if variant_idx is not None and variant_idx < len(row) else ''
             category = row[category_idx] if category_idx is not None and category_idx < len(row) else ''
             if category_idx is None and note_idx is not None:
-                category = name_category_from_note(row[note_idx])
+                category = name_category_from_note(row[note_idx], include_items=True)
                 if not category and not is_glossary_sheet and len(workbook.worksheets) > 1:
                     continue
             enforce_raw = row[enforce_idx] if enforce_idx is not None and enforce_idx < len(row) else ''
@@ -543,8 +543,12 @@ def _truthy_cell(value) -> bool:
     return text in {'1', 'true', 'yes', 'y', '是', '强制'}
 
 
-def name_category_from_note(value: object) -> str:
+def name_category_from_note(value: object, *, include_items: bool = False) -> str:
     text = str(value or '').strip()
+    # Admit explicitly tagged item rows from multi-sheet glossaries during formal QA.
+    # Do not reclassify existing native term snapshots or their review signatures.
+    if include_items and text in {'外观', '外观名', '道具名', '装备名'}:
+        return text
     return '角色名' if text.casefold() in EXPLICIT_NAME_NOTES else ''
 
 
@@ -694,10 +698,20 @@ def _fallback_index(headers: list[str], fallback: int) -> int | None:
     return fallback if fallback < len(headers) else None
 
 
+def _target_header(headers: list[str], lang: str) -> int | None:
+    explicit = target_header_candidates(lang) - {'id'}
+    matches = [i for i, h in enumerate(headers) if h in explicit]
+    if len(matches) > 1:
+        raise ValueError(f"ambiguous target language column: {lang}")
+    if matches:
+        return matches[0]
+    return _find_header(headers, target_header_candidates(lang, include_generic=True) - {'id'})
+
+
 def _detect_columns(ws, lang: str = 'en') -> tuple[int | None, int | None, int | None]:
     lang = normalize_language_code(lang)
     first = next(ws.iter_rows(min_row=1, max_row=1, values_only=True), ())
-    headers = [str(v or '').strip().lower() for v in first]
+    headers = workbook_headers(first, sheet=ws)
 
     def pick(candidates: set[str], fallback: int | None = None) -> int | None:
         for idx, header in enumerate(headers):
@@ -705,14 +719,12 @@ def _detect_columns(ws, lang: str = 'en') -> tuple[int | None, int | None, int |
                 return idx
         return fallback if fallback is None or fallback < len(headers) else None
 
-    id_col = pick({'id', 'key'}, 0)
+    id_col = pick({'id', 'key', '索引id'}, 0)
     src_col = pick(set(SOURCE_HEADERS), 1)
-    target_candidates = target_header_candidates(lang, include_generic=True)
-    tgt_col = pick(target_candidates)
-    if tgt_col == id_col:
-        target_candidates.discard(headers[id_col])
-        tgt_col = pick(target_candidates)
-    if tgt_col is None and _has_explicit_language_header(headers, all_language_target_headers()):
+    tgt_col = _target_header(headers, lang)
+    if tgt_col is not None and tgt_col == id_col:
+        tgt_col = None
+    if tgt_col is None and (lang == 'idn' or _has_explicit_language_header(headers, all_language_target_headers())):
         return id_col, src_col, None
     if tgt_col is None:
         tgt_col = 2 if len(headers) > 2 else None

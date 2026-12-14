@@ -427,6 +427,17 @@ def main(argv: list[str] | None = None) -> int:
     report.add_argument("--promised-by", help="Latest completion time actually shared, with timezone.")
     report.add_argument("--out", type=Path)
 
+    measure = sub.add_parser("measure", help="Report recorded relay usage without resuming a native run.")
+    measure.add_argument("--manifest", required=True, type=Path)
+
+    stage = sub.add_parser("stage-order", help="Join disjoint CN runs into an Excel-verified local candidate only.")
+    stage.add_argument("--input", required=True, type=Path)
+    stage.add_argument("--manifest", required=True, action="append", type=Path)
+    stage.add_argument("--target-langs", required=True)
+    stage.add_argument("--work-dir", required=True, type=Path)
+    stage.add_argument("--term-base", required=True, type=Path)
+    stage.add_argument("--edits", type=Path, help="Reviewed changes JSON: id, cn, lang, before, after, reason")
+
     layout = sub.add_parser("check-excel-layout", help="Inspect a local Excel candidate without modifying it.")
     layout.add_argument("--workbook", required=True, type=Path)
     layout.add_argument("--out", type=Path)
@@ -560,6 +571,20 @@ def main(argv: list[str] | None = None) -> int:
         write_json(reporting_path, reporting)
         manifest.setdefault('reporting', {}).update(reporting)
         write_or_print(workflow_status(manifest), args.out)
+        return 0
+    if args.command == "measure":
+        from utils.relay_usage import journal_usage
+        root = args.manifest.resolve(strict=True).parent
+        if Path(load_manifest(args.manifest)["work_dir"]).resolve() != root:
+            raise ValueError("journal must belong to the original native run")
+        usage = journal_usage(root / "relay_requests.jsonl")
+        write_or_print({"relay": usage}, None)
+        return 0 if usage["journal_complete"] else 1
+    if args.command == "stage-order":
+        from utils.order_assembly import stage_order
+        result = stage_order(args.input, args.manifest, parse_langs(args.target_langs),
+                             args.work_dir, args.term_base, args.edits)
+        write_or_print(result, None)
         return 0
     if args.command == "check-excel-layout":
         from utils.xlsx_layout_probe import check_excel_layout

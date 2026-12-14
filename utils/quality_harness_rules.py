@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from utils.language_config import normalize_language_code
 from utils.readability_checker import check_readability
 from utils.punctuation_policy import FULLWIDTH_PATTERN, punctuation_issues
-from utils.term_checker import check_chinese_residue, check_term_hit
+from utils.term_checker import _normalize_term_entry, _source_term_spans, check_chinese_residue, check_term_hit
 from utils.text_normalize import strip_tags_and_vars
 from utils.ui_detector import is_ui_text
 from utils.ui_length_checker import check_ui_length
@@ -328,9 +328,23 @@ def _check_person_name_terms(
     translation: str,
     person_name_terms: list[tuple[str, str]],
     lang: str = '',
+    strong_terms: dict | None = None,
 ) -> list[CheckResult]:
     results: list[CheckResult] = []
-    for cn_name, expected in _matched_person_name_terms(source, person_name_terms):
+    matches = _matched_person_name_terms(source, person_name_terms)
+    if strong_terms and any(not _contains_expected_person_name(translation, expected, lang=lang)
+                            for _, expected in matches):
+        # Only a verified longer term owns its own span. A separate mention still needs the hero name.
+        covered = [
+            span for term, entry in strong_terms.items()
+            if term in source and any(name != term and name in term for name, _ in matches)
+            and _normalize_term_entry(entry)[1]
+            and not check_term_hit(row_id, term, translation, {term: entry}, lang=lang)
+            for span in _source_term_spans(term, source)
+        ]
+        if covered:
+            matches = _matched_person_name_terms(source, person_name_terms, covered)
+    for cn_name, expected in matches:
         if _contains_expected_person_name(translation, expected, lang=lang):
             continue
         results.append(_issue(
@@ -346,6 +360,7 @@ def _check_person_name_terms(
 def _matched_person_name_terms(
     source: str,
     person_name_terms: list[tuple[str, str]],
+    term_spans: tuple | list = (),
 ) -> list[tuple[str, str]]:
     source = str(source or '')
     covered: list[tuple[int, int]] = []
@@ -357,6 +372,10 @@ def _matched_person_name_terms(
             if index < 0:
                 break
             span = (index, index + len(cn_name))
+            if any(left <= span[0] and span[1] <= right and right - left > len(cn_name)
+                   for left, right in term_spans):
+                start = index + 1
+                continue
             if not any(not (span[1] <= left or span[0] >= right) for left, right in covered):
                 covered.append(span)
                 matches.append((cn_name, expected))

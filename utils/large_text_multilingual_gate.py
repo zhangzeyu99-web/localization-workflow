@@ -24,7 +24,7 @@ from utils.quantity_guard import quantity_issues, visible_text, WORDS
 from utils.review_findings import unresolved_review_detail
 from utils.relay_wire_integrity import wire_markers_changed
 from utils.semantic_constraints import semantic_constraint_issues
-from utils.language_config import target_header_candidates
+from utils.language_config import target_header_candidates, workbook_headers
 from utils.structured_text_template import json_structure_issues
 
 
@@ -771,7 +771,11 @@ def readback_gate(delivery_dir: Path, *, target_langs: list[str], punctuation_mo
         try:
             for sheet in workbook.worksheets:
                 first_row = next(sheet.iter_rows(min_row=1, max_row=1, values_only=True), ())
-                headers = [str(value).strip().upper() if value is not None else "" for value in first_row]
+                try:
+                    headers = [v.upper() for v in workbook_headers(first_row, sheet=sheet)]
+                except ValueError as exc:
+                    add_issue(issues, "ambiguous_header", f"{path.name}:{sheet.title}", "", str(exc))
+                    continue
                 if not _looks_like_translation_sheet(headers, target_langs):
                     continue
                 recognized = True
@@ -789,7 +793,8 @@ def readback_gate(delivery_dir: Path, *, target_langs: list[str], punctuation_mo
                 target_columns: list[tuple[str, int]] = []
                 for lang in target_langs:
                     candidates = {name.upper() for name in target_header_candidates(lang)}
-                    matches = [i for i, header in enumerate(headers) if header in candidates and i != id_col]
+                    matches = [i for i, header in enumerate(headers)
+                               if header in candidates and header != "ID" and i != id_col]
                     if len(matches) > 1:
                         add_issue(issues, "ambiguous_target_column", f"{path.name}:{sheet.title}", lang, "multiple columns match target language")
                         continue
