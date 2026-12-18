@@ -897,7 +897,9 @@ class LargeTextMultilingualProofreadTests(unittest.TestCase):
                 self.cells.extend((row['cn'], row['lang']) for row in rows)
                 return [{'review_key': row['review_key'], 'lang': row['lang'], 'decision': 'ACCEPT',
                          'final': row['current'], 'reason': 'meaning preserved',
-                         'semantic_check': {'source_meaning': row['cn'], 'final_meaning': row['cn'],
+                         'independent_target_reading': {'text': row['current'], 'meaning': row['current'],
+                                                        'predicate_object': 'line', 'tone': 'neutral'},
+                         'semantic_check': {'target_text': row['current'], 'source_meaning': row['cn'], 'final_meaning': row['cn'],
                                             'meaning_preserved': True, 'roles_preserved': True, 'tone_preserved': True}}
                         for row in rows]
 

@@ -28,6 +28,8 @@ from pathlib import Path
 from utils.excel_reader import get_text_pairs, read_language_file, resolve_language_index
 from utils.language_detection import inspect_language_file
 from utils.quality_harness import scan_workbook
+from utils.localization_tradeoffs import declared_type, type_columns
+from utils.semantic_constraints import GAMEPLAY_CHECKS
 from utils.source_reference import collect_english_references, normalize_source_mode
 from utils.process_language_terms import (  # noqa: F401  (re-exported)
     LANG_TERM_PATTERNS,
@@ -61,6 +63,7 @@ from utils.process_language_outputs import (  # noqa: F401  (re-exported)
 
 
 FINAL_BLOCKING_CHECK_TYPES = {
+    *GAMEPLAY_CHECKS,
     'variable_missing',
     'variable_extra',
     'variable_order',
@@ -134,6 +137,7 @@ def run_machine_review(
             f"{english_reference_status.total_rows}"
         )
 
+    types = type_columns(df.columns)
     states: dict[RowId, RowState] = {}
     skipped = 0
     for pair_index, row in pairs.iterrows():
@@ -144,6 +148,7 @@ def run_machine_review(
         state = RowState(rid, str(row['original']), str(row['translation']))
         reference = english_references.get(pair_index)
         state.source_mode = source_mode
+        state.text_type = declared_type(df.loc[pair_index].values, types) if types != (None, None) else ""
         state.reference_en = reference.text if reference else ''
         state.reference_en_status = reference.status if reference else 'not_requested'
         states[rid] = state

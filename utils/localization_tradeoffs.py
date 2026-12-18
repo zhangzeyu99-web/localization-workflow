@@ -1,0 +1,190 @@
+"""Choose copy priorities from the supplied usage, never from a guessed screen size."""
+from __future__ import annotations
+
+import re
+
+from utils.localization_quality_policy import purpose_fields, requires_narrative_review, split_purpose
+from utils.readability_checker import TEXT_TYPE_HEADERS
+from utils.semantic_constraints import gameplay_facts
+from utils.ui_detector import is_ui_text
+from utils.ui_length_checker import assess_ui_length, visible_text_length
+
+
+_UI_TITLES = {"界面标题", "短标题", "ui标题", "ui 标题", "ui title", "ui_title", "compact title"}
+_ROLES = {
+    "badge": ("badge", "corner badge", "icon badge", "角标", "角标文字", "图标角标", "徽标"),
+    "control": ("button", "tab", "ui_short", "label", "ui label", "status label", "按钮", "页签", "标签", "短提示"),
+    "counter": ("counter", "limit counter", "计数器", "限购计数", "计数标签"),
+    "name": ("name", "noun", "名词", "item name", "card name", "card set name", "item_name", "ui_skill_name",
+             "ui_location_name", "ui_building_name", "道具名", "卡名", "卡牌名", "卡组名", "棋子名", "技能名"),
+    "rule": ("mechanic", "rule", "rule_text", "gameplay", "skill description", "rules",
+             "玩法", "玩法说明", "活动规则", "属性说明", "技能描述", "技能说明", "道具说明"),
+    "commerce": ("billing", "purchase rules", "pricing", "probability", "付费规则", "概率说明", "充值规则"),
+    "notice": ("mail", "standalone mail", "mail body", "announcement", "notice", "邮件", "邮件正文", "公告"),
+    "title": ("title", "chapter title", "chapter_title", "story title", "activity title", "标题", "章节标题", "活动标题", "剧情标题", *_UI_TITLES),
+    "profile": ("character profile", "character bio", "角色简介", "人物简介"),
+    "art": ("art label", "art lettering", "美术字"),
+    "story": ("story",),
+}
+_ROLE_BY_TYPE = {alias: role for role, aliases in _ROLES.items() for alias in (role, *aliases)}
+_COUNTER = re.compile(
+    r"(?:本|每)?(?:赛季|日|天|周|星期|月|永久|活动)?(?:限购|购买上限|购买次数上限)"
+    r"(?:[：:（）()次\s/／0-9]|\{[\w.]+\}|%[ds]|<@\d+>)*"
+)
+COMPACT_ROLES = frozenset({"badge", "control", "counter", "name"})
+_GUIDANCE = {
+    "badge": "Use the shortest familiar, unambiguous label. A payment bonus must not sound like a fee.",
+    "control": "Keep the action or state immediately clear; omit an object only if the screen supplies it.",
+    "counter": "Keep cap, reset period, counts and separators. Permanent is not a recurring cap.",
+    "name": "Keep the object and distinguishing modifier. Remove filler, not identity or official names.",
+    "rule": "Use fewer words, keeping trigger, actor, target, count, effect, exceptions and timing. No badge word budget.",
+    "commerce": "Be concise without obscuring eligibility, price, odds, entitlement or exclusions.",
+    "story": "Preserve voice, referents, uncertainty and strength of intent. Keep narration distinct from spoken lines.",
+    "notice": "Standalone copy: keep dates, actions, consequences and exceptions; remove only filler.",
+    "title": "Keep the distinguishing image or theme. Do not turn a heading into an instruction.",
+    "profile": "Describe the character and their actual role; not a spoken line.",
+    "art": "Keep intentional line breaks and the visual hierarchy; no arbitrary character cap.",
+}
+
+
+def copy_role(row: dict) -> str:
+    if row.get("narrative_review_required") or requires_narrative_review(row):
+        return "story"
+    _, purpose = purpose_fields(row)
+    source = str(row.get("cn") or row.get("source") or row.get("original") or "").strip()
+    for value in (purpose, row.get("name_type"), row.get("copy_role")):
+        if not value:
+            continue
+        kind = split_purpose(str(value))[0].replace("-", " ")
+        role = _ROLE_BY_TYPE.get(kind)
+        if role:
+            if role == "control" and _COUNTER.fullmatch(source):
+                return "counter"
+            return role
+    if _COUNTER.fullmatch(source):
+        return "counter"
+    return "general"
+
+
+def type_columns(headers) -> tuple[int | None, int | None]:
+    names = [str(h or "").strip().lower() for h in headers]
+    return (next((i for i, h in enumerate(names) if h in TEXT_TYPE_HEADERS), None),
+            next((i for i, h in enumerate(names) if h in {"用途", "文案用途", "usage", "copy_role"}), None))
+
+
+def declared_type(values, columns) -> str:
+    typed, usage = columns
+    for i in (typed, usage):
+        if i is None or i >= len(values) or not isinstance(values[i], str):
+            continue
+        value = values[i].strip()
+        if value and (i == typed or copy_role({"text_type": value}) != "general"):
+            return value
+    return ""
+
+
+def role_guidance(roles) -> str:
+    used = set(roles)
+    return "".join(f" {role}: {rule}" for role, rule in _GUIDANCE.items() if role in used)
+
+
+def is_compact_copy(row: dict) -> bool:
+    role = copy_role(row)
+    return role in COMPACT_ROLES or (
+        role == "title" and split_purpose(purpose_fields(row)[1])[0].replace("-", " ") in _UI_TITLES
+    )
+
+
+def transport_row(row: dict, stage: str = "", target_langs=()) -> dict:
+    role = copy_role(row)
+    context, value = purpose_fields(row)
+    facts = {} if row.get("source_mode") == "en" else gameplay_facts(row.get("cn") or "")
+    if role == "general" and "copy_role" not in row and not facts:
+        return row
+    result = dict(row, copy_role=role)
+    if facts:
+        result["gameplay_facts"] = facts
+    head, detail = split_purpose(value)
+    if detail and "type_detail" not in context and copy_role({"text_type": head}) != "general":
+        # Split on the wire only. Preserve the original type in source bindings and cache keys.
+        typed = {**context, "text_type": head, "type_detail": detail}
+        outer = row.get("context")
+        if isinstance(outer, dict) and "segment_context" in outer:
+            typed = {**outer, "segment_context": typed}
+        result["context"] = typed
+    if stage and is_compact_copy(row):
+        return _with_budget(result, stage, target_langs)
+    return result
+
+
+def ui_layout(row: dict) -> bool | None:
+    """An explicit layout takes precedence over a classifier that sees the target length."""
+    role = copy_role(row)
+    if role in {"control", "badge"}:
+        return True
+    if role == "title":
+        return is_compact_copy(row)
+    if role in {"story", "rule", "commerce", "profile", "notice", "art"}:
+        return False
+    return None
+
+
+def compact_budget(row: dict, lang: str, current: str | None):
+    if row.get("source_mode") == "en" or not is_compact_copy(row):
+        return None
+    context = row.get("context")
+    if ":segment:" in str(row.get("review_key", "")) or row.get("segment_source_context") or (
+            isinstance(context, dict) and ("segment_context" in context or "segment_source_context" in context)):
+        return None  # A single template fragment is not the complete control.
+    source = str(row.get("cn") or row.get("source") or "")
+    ui = ui_layout(row)
+    if ui is None:
+        ui = is_ui_text(source, current or "")[0]
+    result = assess_ui_length(row.get("id"), source, current, ui, lang)
+    return result if result and result.policy != "exempt" else None
+
+
+def _with_budget(row: dict, stage: str, target_langs) -> dict:
+    if stage == "translate":
+        values = dict.fromkeys(target_langs)
+    else:
+        values = row.get("translations") if stage == "review" else {row.get("lang"): row.get("current")}
+    limits = {}
+    for lang, current in (values or {}).items():
+        if lang and (limit := compact_budget(row, lang, current)):
+            limits[lang] = {"budget": limit.budget, "policy": limit.policy}
+            if current is not None:
+                limits[lang]["current"] = limit.target_length
+            if stage == "audit" and row.get("suggested"):
+                limits[lang]["suggested"] = visible_text_length(row["suggested"])
+    return dict(row, ui_length=limits) if limits else row
+
+
+def validate_review_length(row: dict, lang: str, current: str, selected: str) -> None:
+    if any(mark in selected for mark in ("\n", "\r", r"\n")):
+        limit = compact_budget(row, lang, None)
+        if limit and limit.policy == "hard":
+            raise ValueError(f"ui_length_overflow: {lang} keep the original single-line control.")
+    for draft in (selected,) if selected == current else (selected, current or None):
+        limit = compact_budget(row, lang, draft)
+        if limit and limit.policy == "hard" and visible_text_length(selected) > limit.budget:
+            raise ValueError(f"ui_length_overflow: {lang} max {limit.budget} visible characters; "
+                             "keep a correct abbreviation or fix within budget without dropping meaning.")
+
+
+def role_payload(payload: dict, stage: str) -> tuple[dict, str]:
+    """Only annotate the transport copy. Blind reads never receive the source role."""
+    if stage not in {"translate", "review", "audit"}:
+        return payload, ""
+    field = "suggestions" if stage == "audit" else "rows"
+    rows = [transport_row(row, stage, payload.get("target_languages") or ()) for row in payload.get(field) or []]
+    roles = [row.get("copy_role", "general") for row in rows]
+    guide = role_guidance(roles)
+    if any(row.get("gameplay_facts") for row in rows):
+        guide += (" Preserve gameplay_facts from the current source, including implicit conditions."
+                  " If a shorter term has no verified equivalent definition, retain the qualifier.")
+    if any(row.get("ui_length") for row in rows):
+        guide += (" ui_length is per language, in visible characters excluding whitespace, tags and variables."
+                  " Respect hard budgets even when revising. Soft budgets are advisory. Keep clear abbreviations;"
+                  " never expand them just for style or shorten by truncating gameplay conditions.")
+    return ({**payload, field: rows}, guide) if guide else (payload, "")

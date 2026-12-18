@@ -193,6 +193,7 @@ def test_deep_proofread_partitions_after_single_language_projection(tmp_path):
         checkpoint_identity = "fake-auditor"
 
         def audit_batch(self, rows):
+            assert all(row.get("semantic_check_required") for row in rows)
             seen_audit_batches.append((rows[0]["lang"], len(rows)))
             return [
                 {
@@ -201,6 +202,13 @@ def test_deep_proofread_partitions_after_single_language_projection(tmp_path):
                     "decision": "ACCEPT",
                     "final": row["current"],
                     "reason": "verified",
+                    "semantic_check": {
+                        "target_text": row["current"], "source_meaning": "test line", "final_meaning": "test line",
+                        "meaning_preserved": True, "roles_preserved": True, "tone_preserved": True,
+                    },
+                    "independent_target_reading": {
+                        "text": row["current"], "meaning": "test line", "predicate_object": "example", "tone": "neutral",
+                    },
                 }
                 for row in rows
             ]

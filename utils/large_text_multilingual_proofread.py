@@ -32,10 +32,13 @@ from utils.large_text_multilingual_executor import (
 )
 from utils.large_text_multilingual_runner import load_manifest
 from utils.language_config import SUPPORTED_TRANSLATION_LANGUAGES
-from utils.localization_quality_policy import requires_name_semantic_check
+from utils.localization_quality_policy import (
+    purpose_fields, requires_name_semantic_check, requires_narrative_review, source_context, split_purpose,
+)
+from utils.semantic_constraints import gameplay_facts, validate_gameplay
 from utils.quality_harness_terms import is_fixed_glossary_seed
 from utils.relay_wire_integrity import wire_markers_changed
-from utils.review_ui_budget import validate_review_length
+from utils.localization_tradeoffs import copy_role, validate_review_length
 from utils.structured_text_template import (
     ParsedTemplate,
     ReviewSlot,
@@ -82,12 +85,8 @@ def _attach_dialogue_evidence(rows: list[dict[str, Any]]) -> list[dict[str, Any]
     groups: dict[tuple[str, str, str], list[int]] = {}
     contexts: dict[int, dict] = {}
     for index, row in enumerate(rows):
-        raw = row.get("context") or ""
-        try:
-            context = raw if isinstance(raw, dict) else json.loads(raw)
-        except (ValueError, TypeError):
-            continue
-        if not isinstance(context, dict) or context.get("type") != "dialogue" or not context.get("scene") or should_use_template(row):
+        context, _ = purpose_fields(row)
+        if not context.get("scene") or not requires_narrative_review(row) or should_use_template(row):
             continue
         contexts[index] = context
         key = (str(row.get("source_file") or ""), str(row.get("sheet") or ""), str(context["scene"]))
@@ -117,7 +116,8 @@ def _review_signature(row: dict[str, Any], target_langs: list[str]) -> str:
             "source_mode": row.get("source_mode", "cn"),
             "reference_en": row.get("reference_en", ""),
             "reference_en_status": row.get("reference_en_status", "not_requested"),
-            "context": row.get("context", ""),
+            "context": source_context(row),
+            **({"narrative_review_required": True} if requires_narrative_review(row) else {}),
             "dialogue_evidence": row.get("dialogue_evidence") or {},
             "risk_flags": row.get("risk_flags") or [],
             "tokens": row.get("tokens") or [],
@@ -192,13 +192,14 @@ def _review_row(row: dict[str, Any], review_key: str, target_langs: list[str]) -
         "source_mode": str(row.get("source_mode") or "cn"),
         "reference_en": str(row.get("reference_en") or ""),
         "reference_en_status": str(row.get("reference_en_status") or "not_requested"),
-        "context": row.get("context") or "",
+        "context": source_context(row),
         "dialogue_evidence": row.get("dialogue_evidence") or {},
         "risk_flags": row.get("risk_flags") or [],
         "protected_tokens": row.get("tokens") or [],
         "term_hits": row.get("term_hits") or [],
         "seed_origin": row.get("seed_origin") or "",
         "name_semantic_check_required": requires_name_semantic_check(row),
+        **({"narrative_review_required": True} if requires_narrative_review(row) else {}),
         "translations": {
             lang: str((row.get("translations") or {}).get(lang) or "") for lang in target_langs
         },
@@ -215,6 +216,8 @@ def _is_high_risk_review_row(row: dict[str, object]) -> bool:
         or len(row.get("protected_tokens") or []) >= 3
         or len(row.get("term_hits") or []) >= 3
         or explicit
+        or row.get("narrative_review_required")
+        or (row.get("source_mode") != "en" and gameplay_facts(source))
         or row.get('name_semantic_check_required')
     )
 
@@ -462,6 +465,7 @@ def _validate_suggestions(
         if integrity:
             raise ValueError(f"review suggestion JSON integrity failed: {integrity}")
         validate_review_length(trusted, row["lang"], current, suggested)
+        validate_gameplay(trusted, row["lang"], suggested)
         validated.append(
             {
                 "review_key": str(row["review_key"]),
@@ -516,6 +520,7 @@ def _validate_audit(
         if integrity:
             raise ValueError(f"audit {decision} JSON integrity failed: {integrity}")
         validate_review_length(fix, row["lang"], fix.get("current", fix.get("original", "")), selected)
+        validate_gameplay(fix, row["lang"], selected)
         if fix.get('status') == 'KEEP' and decision == 'REVERT':
             raise ValueError('A KEEP audit must ACCEPT the current target or REVISE it; REVERT is unresolved')
         if is_fixed_glossary_seed(fix) and selected != str(fix.get('current') or ''):
@@ -528,7 +533,8 @@ def _validate_audit(
         if known_semantic_regressions(fix, str(row["lang"]), selected):
             raise ValueError("known semantic regression in accepted audit final")
         check = row.get("semantic_check")
-        if fix.get("semantic_check_required") and decision in {"ACCEPT", "REVISE"}:
+        narrative = bool(fix.get("narrative_review_required"))
+        if narrative or (fix.get("semantic_check_required") and decision in {"ACCEPT", "REVISE"}):
             if not isinstance(check, dict) or any(
                 not isinstance(check.get(field), str) or not check[field].strip()
                 for field in ("source_meaning", "final_meaning")
@@ -536,6 +542,13 @@ def _validate_audit(
                 "meaning_preserved", "roles_preserved", "tone_preserved"
             )):
                 raise ValueError("dialogue semantic evidence missing or contradicts accepted change")
+        if narrative:
+            reading = row.get("independent_target_reading")
+            if (check.get("target_text") != selected or not isinstance(reading, dict)
+                    or reading.get("text") != selected or any(
+                        not isinstance(reading.get(field), str) or not reading[field].strip()
+                        for field in ("meaning", "predicate_object", "tone"))):
+                raise ValueError("narrative evidence must be bound to the selected final text")
         if fix.get('name_semantic_check_required'):
             if not _preserves_protected_tokens(str(fix.get('cn') or ''), selected, fix.get('protected_tokens')):
                 raise ValueError('name final must preserve protected tokens; cannot restore an unaudited target')
@@ -655,18 +668,10 @@ _NARRATIVE_CONTEXT_RE = re.compile(
 
 
 def _has_narrative_context(context: object) -> bool:
-    if isinstance(context, str):
-        if context.lstrip().startswith("{"):
-            try:
-                return _has_narrative_context(json.loads(context))
-            except json.JSONDecodeError:
-                pass
-        return bool(_NARRATIVE_CONTEXT_RE.search(context))
-    if not isinstance(context, dict):
-        return False
+    fields, purpose = purpose_fields({"context": context})
     return (
-        any(context.get(key) for key in ("scene", "speaker", "addressee", "dialogue_type"))
-        or any(_NARRATIVE_CONTEXT_RE.search(str(context.get(key) or "")) for key in ("type", "text_type"))
+        any(fields.get(key) for key in ("scene", "speaker", "addressee", "dialogue_type"))
+        or bool(_NARRATIVE_CONTEXT_RE.search(split_purpose(purpose)[0]))
     )
 
 
@@ -705,6 +710,8 @@ def _requires_independent_audit(
         return True, "numeric_or_markup"
     if _has_narrative_context(context):
         return True, "narrative_or_announcement"
+    if gameplay_facts(source) or copy_role(fix) in {"rule", "commerce", "counter", "notice"}:
+        return True, "gameplay_or_commerce"
     if _ACTION_RISK_RE.search(source):
         return True, "action_or_negation"
     if len(source) > 80 or len(current) > 180 or any(
@@ -781,7 +788,7 @@ def run_deep_proofread(
                 and str(hit.get("source") or hit.get("CN") or hit.get("term") or "")
                 in source_slot
             ]
-            context = row.get('context')
+            context = source_context(row)
             slot_context = {**context, 'segment_source_context': slots[target_langs[0]].source_context} if isinstance(context, dict) else slots[target_langs[0]].source_context
             slot_name_check = requires_name_semantic_check({**row, 'cn': source_slot, 'term_hits': term_hits})
             review_rows.append(
@@ -795,6 +802,7 @@ def run_deep_proofread(
                     "context": slot_context,
                     "seed_origin": row.get('seed_origin') or '',
                     "name_semantic_check_required": slot_name_check,
+                    **({"narrative_review_required": True} if requires_narrative_review(row) else {}),
                     "risk_flags": row.get("risk_flags") or [],
                     "protected_tokens": [],
                     "term_hits": term_hits,
@@ -848,7 +856,8 @@ def run_deep_proofread(
                 for row in review_rows
                 if (str(row["review_key"]), lang) not in reusable
             ]
-            for batch in _partition_requests(missing, max_rows=batch_size, max_chars=48000, output_languages=1):
+            for batch in _partition_requests(missing, max_rows=batch_size, max_chars=48000, output_languages=1,
+                                             stage="review"):
                 checkpoint = _batch_checkpoint(
                     review_checkpoint_dir,
                     f"review-v2:{lang}",
@@ -921,7 +930,9 @@ def run_deep_proofread(
                     )},
                     'current': (trusted.get('translations') or {}).get(suggestion['lang'], ''),
                     'dialogue_evidence': _language_evidence(trusted.get('dialogue_evidence'), suggestion['lang']),
-                    'semantic_check_required': bool(trusted.get('dialogue_evidence')) or bool(trusted.get('name_semantic_check_required')) or any(
+                    **({'narrative_review_required': True} if trusted.get('narrative_review_required') else {}),
+                    'semantic_check_required': bool(trusted.get('narrative_review_required'))
+                    or bool(trusted.get('dialogue_evidence')) or bool(trusted.get('name_semantic_check_required')) or any(
                         'dialogue' in str(flag).lower() or 'idiom' in str(flag).lower()
                         for flag in (trusted.get('risk_flags') or [])
                     ),
@@ -968,7 +979,8 @@ def run_deep_proofread(
             lang_cache_keys = {(row['review_key'], row['lang']): _audit_item_key(row) for row in lang_api_fixes}
             lang_reusable_audits = _load_audit_item_checkpoints(audit_checkpoint_dir, lang_api_fixes)
             lang_audit_jobs: list[tuple[list[dict[str, Any]], Path]] = []
-            for batch in _partition_requests(lang_api_fixes, max_rows=batch_size, max_chars=48000, output_languages=1):
+            for batch in _partition_requests(lang_api_fixes, max_rows=batch_size, max_chars=48000, output_languages=1,
+                                             stage="audit"):
                 missing = [row for row in batch if lang_cache_keys[(row['review_key'], row['lang'])] not in lang_reusable_audits]
                 if missing:
                     legacy = _batch_checkpoint(
@@ -1287,8 +1299,12 @@ def run_deep_proofread(
                     final_text = decision["final"] or suggestion["suggested"]
                     reasons.append(suggestion["reason"])
                     audit_reasons.append(decision["reason"])
-                if not _preserves_protected_tokens(str(row.get('cn') or before), final_text, row.get("tokens") or []):
+                retained = _preserves_protected_tokens(str(row.get('cn') or before), final_text, row.get("tokens") or [])
+                if not retained:
                     final_text = before
+                if signature in structured_signatures or not retained:
+                    validate_review_length(row, lang, before, final_text)
+                    validate_gameplay(row, lang, final_text)
                 if final_text != before:
                     issues.append(
                         {

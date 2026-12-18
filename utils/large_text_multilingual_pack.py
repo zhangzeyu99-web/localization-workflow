@@ -14,6 +14,8 @@ from utils.language_config import (
     SOURCE_HEADERS, normalize_language_code, target_header_candidates, variant_header_candidates, workbook_headers,
 )
 from utils.large_text_multilingual_gate import protected_tokens
+from utils.localization_quality_policy import requires_narrative_review, split_purpose
+from utils.localization_tradeoffs import declared_type, type_columns
 from utils.quality_harness_terms import (
     CHARACTER_NAME_CATEGORIES, _split_term_variants, name_category_from_note, term_enforcement_kind,
 )
@@ -254,18 +256,18 @@ _RETRANSLATE_TEXT_TYPE_MARKERS = (
     "【中文修改】", "【中文大改】", "【新增】", "[retranslate]",
 )
 _NO_RETRANSLATE_RE = re.compile(r"(?:无需|无须|不需|不需要|不必|不要|不)\s*(?:重新翻译|重译)")
-RETRANSLATE_MARKER_POLICY = 2
+RETRANSLATE_MARKER_POLICY = 3
 
 
 def _is_retranslate_marked(status_values: list[object], text_type: str) -> bool:
     values = [str(value or "").strip().lower() for value in status_values]
-    text_type = text_type.lower()
+    # A scene note may veto retranslation but never opt a row into it.
     if any(_NO_RETRANSLATE_RE.search(value) for value in [*values, text_type]):
         return False
     return any(
         re.sub(r"^\d{1,2}[./-]\d{1,2}\s*", "", value) in _RETRANSLATE_VALUE_MARKERS
         for value in values
-    ) or any(marker in text_type for marker in _RETRANSLATE_TEXT_TYPE_MARKERS)
+    ) or any(marker in split_purpose(text_type)[0] for marker in _RETRANSLATE_TEXT_TYPE_MARKERS)
 
 
 def load_style_hint(path: Path | None) -> str:
@@ -311,7 +313,14 @@ def prepare_pack(
                 headers = workbook_headers(first, sheet=sheet)
                 id_col = _find_header(headers, {"id", "key", "索引id"})
                 source_col = _find_header(headers, {header.lower() for header in SOURCE_HEADERS})
-                text_type_col = _find_header(headers, {"文本类型", "文案类型", "text_type", "texttype"})
+                types = type_columns(headers)
+                scene_columns = {
+                    key: hits[0] for key, aliases in (
+                        ("scene", {"场景", "场景id", "scene", "scene_id"}),
+                        ("speaker", {"说话人", "说话角色", "speaker"}),
+                        ("addressee", {"说话对象", "受话人", "addressee"}),
+                    ) if len(hits := [i for i, h in enumerate(headers) if h in aliases]) == 1
+                }
                 marker_cols = [
                     i for i, header in enumerate(headers)
                     if header in _RETRANSLATE_HEADER_CANDIDATES or header in _RETRANSLATE_NOTE_HEADERS
@@ -349,9 +358,10 @@ def prepare_pack(
                                 f"target column is not empty: {input_path.name}:{sheet.title}!R{row_index}:{lang}"
                             )
                     source_text = str(source)
-                    text_type = str(values[text_type_col] or "").strip() if text_type_col is not None and text_type_col < len(values) else ""
+                    text_type = declared_type(values, types)
                     row_marked = retranslate_marked and task_mode == "review" and _is_retranslate_marked(
-                        [values[col] for col in marker_cols if col < len(values)], text_type
+                        [values[col] for col in marker_cols if col < len(values)],
+                        declared_type(values, (types[0], None)),
                     )
                     use_current_cn = task_mode == "review" and retranslate_marked and row_marked
                     row_context = context
@@ -361,6 +371,12 @@ def prepare_pack(
                             row_context["project_style"] = style_hint
                         if text_type:
                             row_context["text_type"] = text_type
+                            if requires_narrative_review({"context": row_context}):
+                                for field, index in scene_columns.items():
+                                    if index < len(values) and values[index] is not None:
+                                        value = str(values[index]).strip()
+                                        if value and not value.startswith("="):
+                                            row_context[field] = value
                     if source_mode == "cn" or use_current_cn:
                         reference_en = ""
                         reference_status = "not_requested"

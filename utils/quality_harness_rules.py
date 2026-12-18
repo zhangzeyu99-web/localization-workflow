@@ -19,7 +19,8 @@ from utils.ui_detector import is_ui_text
 from utils.ui_length_checker import check_ui_length
 from utils.variable_checker import CheckResult, check_all as check_variables
 from utils.quantity_guard import quantity_issues
-from utils.semantic_constraints import semantic_constraint_issues
+from utils.semantic_constraints import GAMEPLAY_CHECKS, semantic_constraint_issues
+from utils.localization_tradeoffs import ui_layout
 from utils.structured_text_template import JSON_HARD_ISSUES
 
 HTML_ENTITY_PATTERN = re.compile(r'&(?:#[0-9]+|#x[0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]+);')
@@ -49,7 +50,7 @@ DEFAULT_HARD_ISSUES = {
     *JSON_HARD_ISSUES,
     'number_missing',
     'semantic_entity_number_missing',
-    'semantic_action_condition_missing',
+    *GAMEPLAY_CHECKS,
     'semantic_enemy_scope_missing',
     'semantic_negation_missing',
     'quantity_count_missing',
@@ -131,8 +132,12 @@ def check_row(row_id, source: str, translation: str, lang: str = 'en', punctuati
     return results
 
 
-def _check_ui_length(row_id, source: str, translation: str, lang: str) -> list[CheckResult]:
-    is_ui, _, _ = is_ui_text(source, translation)
+def _check_ui_length(row_id, source: str, translation: str, lang: str, text_type: str = "") -> list[CheckResult]:
+    is_ui = ui_layout({"cn": source, "text_type": text_type})
+    if is_ui is False:
+        return []
+    if is_ui is None:
+        is_ui, _, _ = is_ui_text(source, translation)
     return [
         _coerce_check_result(issue, source, translation)
         for issue in check_ui_length(row_id, source, translation, is_ui=is_ui, lang=lang)

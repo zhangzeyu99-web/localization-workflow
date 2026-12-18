@@ -1,4 +1,4 @@
-"""High-confidence, source-bound semantic constraints for CN -> EN/ES/PT.
+"""High-confidence, source-bound semantic constraints for Chinese source text.
 
 Findings block acceptance and require correction or contextual review. They do
 not claim to establish semantic equivalence for unrestricted natural language.
@@ -21,14 +21,175 @@ ENEMY = {'en': r'\b(?:enem(?:y|ies)|opponent|opposing|hostile)\b', 'es': r'\b(?:
 NEGATION = {'en': r"\b(?:not|no|never|cannot|can't|unable|unavailable|impossible|without|disabled|banned|prohibited|muted)\b|n't\b", 'es': r'\b(?:no|sin|nunca|imposible|inhabilitad[oa]|prohibid[oa]|silenciad[oa])\b', 'pt': r'\b(?:não|nao|sem|nunca|impossível|indisponível|desativad[oa]|proibid[oa]|silenciad[oa])\b'}
 
 
-def semantic_constraint_issues(source: str, target: str, lang: str) -> list[tuple[str, str]]:
+GAMEPLAY_CHECKS = frozenset({
+    'semantic_limit_period_changed', 'semantic_limit_period_missing', 'semantic_action_condition_missing',
+    'semantic_reward_guarantee_changed', 'semantic_reward_selection_changed', 'semantic_card_eligibility_unverified',
+    'semantic_opportunity_changed', 'semantic_exchange_direction_changed',
+})
+
+_LIMIT_PERIODS = {
+    # A novel abbreviation is not evidence that a standalone cap has lost its period.
+    'en': (r'season(?:al)?', r'day|daily', r'week(?:ly)?', r'month(?:ly)?'),
+    'ru': (r'сезон\w*', r'день|сутки|ежеднев\w*', r'недел\w*|еженедел\w*', r'месяц\w*|ежемесяч\w*'),
+    'de': (r'saison\w*', r'tag|tages\w*|täglich\w*', r'woche\w*|wöchentlich\w*', r'monat\w*'),
+    'fr': (r'saison\w*', r'jour|quotidien\w*|journalier\w*', r'semaine|hebdo\w*', r'mois|mensuel\w*'),
+    'es': (r'temporada', r'día|diari[oa]', r'semana[l]?', r'mes|mensual'),
+    'pt': (r'temporada', r'dia|diári[oa]', r'semana[l]?', r'mês|mensal'),
+    'vi': (r'mùa', r'ngày', r'tuần', r'tháng'),
+    'idn': (r'musim', r'hari(?:an)?', r'minggu(?:an)?', r'bulan(?:an)?'),
+}
+_BARE_LIMIT = {
+    'en': r'(?:(?:purchase|buy|buying) )?(?:limit|cap)', 'ru': r'(?:лимит|ограничение)(?: покупок)?',
+    'de': r'(?:kauf)?limit', 'fr': r"limite(?: d['’]achat)?", 'es': r'límite(?: de compras?)?',
+    'pt': r'limite(?: de compras?)?', 'vi': r'giới hạn(?: mua)?', 'idn': r'batas(?: pembelian)?',
+}
+_PERMANENT = {
+    'en': r'lifetime|permanent', 'ru': r'навсегда|постоянн\w*', 'de': r'dauerhaft\w*|lebenslang\w*',
+    'fr': r'à vie|permanente?', 'es': r'permanente|de por vida', 'pt': r'permanente|vitalíci[ao]',
+    'vi': r'vĩnh viễn', 'idn': r'permanen|seumur hidup',
+}
+_CAP = re.compile(r'(?:本|每)?(赛季|日|天|周|星期|月|永久)(?:可购买|限购|购买上限|购买次数上限)[\s:：/／×\d次()（）]*')
+_WIN_REQUIRED = {
+    'en': (r'^win(?=[.!]?$)|win the (?:match|game|round)|win (?:to|and)|(?:must|have to|need to) win'
+           r'(?: the (?:match|game|round))?(?=[.!,:;]|$)|(?:only if|after|once) you win|'
+           r'(?:victory|winning|a win) (?:is )?required|(?:after|by|upon) winning|requires? (?:a win|victory)'),
+    'fr': r'gagne[rz]? (?:la partie|le match|pour)|victoire (?:requise|obligatoire)|après (?:une|la) victoire',
+    'de': r'gewinne (?:das spiel|um|und)|(?:nach|bei) einem sieg|sieg erforderlich|musst gewinnen',
+    'es': r'gana[rs]? (?:la partida|el partido|para)|tras (?:una|la) victoria|solo si ganas',
+    'pt': r'ganh[ae]r? (?:a partida|o jogo|para)|vence[r]? (?:a partida|para)|após (?:uma|a) vitória',
+    'ru': r'победите|выиграйте|после победы|необходимо победить',
+}
+_UNCERTAIN_REWARD = {
+    'en': r'(?:may|might|could) (?:get|receive|win)|chance (?:of|to)|not guaranteed',
+    'de': r'chance (?:auf|eine)|vielleicht|nicht garantiert',
+    'fr': r"chance (?:de|d['’])|peut-être|pas garantie?",
+    'es': r'(?:posibilidad|probabilidad) de|puede que|quizás|no (?:está |se )?garantizad[oa]',
+    'pt': r'(?:hipótese|possibilidade|chance) de|talvez|não (?:é )?garantid[oa]',
+    'ru': r'шанс|возможно|не гарантирован\w*',
+}
+_NEW_ONLY = {
+    'en': r'new card', 'de': r'neue karte', 'fr': r'nouvelle carte', 'es': r'carta nueva|nueva carta',
+    'pt': r'carta nova|nova carta', 'ru': r'новая карта|новую карту',
+}
+_MISSING_CARD = {
+    'en': (r"missing|unowned|not (?:yet )?owned|don['’]t|haven['’]t|do not|lack|not in|"
+           r"never (?:owned|had|collected)|yet to (?:get|own|collect)|new to your collection"),
+    'de': r'fehl\w*|nicht|keine', 'fr': r'manqu\w*|pas|jamais|absente',
+    'es': r'falta\w*|no|sin', 'pt': r'falta\w*|não|sem', 'ru': r'нет|не|недостающ\w*',
+}
+_LOSE_ITEM = {
+    'en': r'lose (?:your|the|a) (?:gold(?:en)? )?(?:reward|prize|(?:wild )?card|wildcard)',
+    'de': r'verlierst (?:du )?(?:deine|die) (?:goldene )?(?:belohnung|karte|wild card)',
+    'fr': r'perdras (?:ta|la) (?:récompense|carte)', 'es': r'perderás (?:tu|el|la) (?:recompensa|comodín|carta)',
+    'pt': r'perderás (?:a |o )?(?:tua |teu )?(?:recompensa|jóquer|carta)',
+}
+_REVERSED_TRADE = {
+    'en': r'(?:trade|exchange|redeem) (?:a|your|one) missing card for',
+    'de': r'(?:eine |die )?fehlende karte gegen', 'fr': r'(?:une|la) carte manquante contre',
+    'es': r'(?:una|la) carta (?:que te falt[ae]|faltante) por', 'pt': r'(?:uma|a) carta (?:que te falt[ae]|em falta) por',
+}
+
+
+def gameplay_facts(source: str) -> dict[str, str]:
+    """Describe only propositions anchored in the current source, never a reference or a note."""
+    return _visible_facts(visible_text(source))
+
+
+def _visible_facts(src: str) -> dict[str, str]:
+    src = re.sub(r'%[sd]', ' ', src).strip()
+    if cap := _CAP.fullmatch(src):
+        return {'purchase_period': cap[1]}
+    if re.fullmatch(r'参[与加](?:活动|比赛)?即(?:可|能)(?:领取|获得|领奖)(?:奖励)?[!！。]?', src):
+        return {'eligibility': 'participation alone; no victory required'}
+    if (re.fullmatch(r'(?:必得|必定获得|保证获得)[^，。；！？\n]{1,24}[!！。]?', src)
+            and not re.search(r'机会|概率|可能|不一定|是否|[?？]', src)):
+        reward = {'reward': 'guaranteed'}
+        if '未拥有' in src and '卡' in src:
+            reward['ownership'] = 'not owned; new alone is not sufficient evidence'
+        elif '以下之一' in src:
+            reward['selection'] = 'one of the following, not all'
+        elif '此新卡' in src:
+            reward['card'] = 'this specific new card'
+        return reward
+    if re.search(r'(?:^|[?？。！])\s*放弃(?:后|将|会|将会)?失去获得[^，。；！？\n]{1,20}的机会', src):
+        return {'loss': 'opportunity to obtain, not an owned item'}
+    if re.match(r'(?:使?用(?:普通|黄金)?万能卡来?)?兑换(?:您|你)?(?:缺少|缺失|没有|未拥有)的(?:任意)?卡', src):
+        return {'receive': 'a missing card, not the item paid'}
+    return {}
+
+
+def _reward_issue(facts: dict, dst: str, lang: str) -> tuple[str, str] | None:
+    dst = ' '.join(dst.split()).lstrip('¡¿')
+
+    def matches(patterns):
+        return lang in patterns and re.search(rf'\b(?:{patterns[lang]})\b', dst, re.I)
+
+    if 'eligibility' in facts and lang in _WIN_REQUIRED:
+        for clause in re.split(r'[.!?;,:]+', dst):
+            if (re.search(rf'\b(?:{_WIN_REQUIRED[lang]})\b', clause.strip(), re.I)
+                    and not re.search(r"\b(?:not|never|no|without|nicht|pas|sin|sem|não|не)\b|n['’]t\b", clause, re.I)):
+                return 'semantic_action_condition_missing', 'Participation does not require winning'
+    if ('reward' in facts and (risk := matches(_UNCERTAIN_REWARD))
+            and not re.search(r"(?:100\s*%|\bnot (?:just )?a)\s*$", dst[:risk.start()], re.I)):
+        return 'semantic_reward_guarantee_changed', 'Guaranteed reward described as uncertain'
+    if 'card' in facts and re.search(
+            r'\b(?:random (?:new )?card|carte (?:nouvelle )?aléatoire|(?:nueva |nova )?carta (?:nueva |nova )?'
+            r'(?:aleatoria|aleatória)|zufällige (?:neue )?karte)\b', dst, re.I):
+        return 'semantic_reward_selection_changed', 'A specific card is guaranteed, not a random card'
+    if 'selection' in facts and re.match(
+            r'(?:you get )?(?:all (?:cards|rewards|of these|of the following)|toutes ces cartes|todas estas cartas|alle diese karten)\b',
+            dst, re.I):
+        return 'semantic_reward_selection_changed', 'Only one of the listed rewards is guaranteed'
+    if 'ownership' in facts and lang == 'en' and re.search(
+            r"\bcard (?:that )?you already own\b", dst, re.I) and not matches(_MISSING_CARD):
+        return 'semantic_card_eligibility_unverified', 'Already owned is the opposite of not owned'
+    if 'ownership' in facts and matches(_NEW_ONLY) and not matches(_MISSING_CARD):
+        return 'semantic_card_eligibility_unverified', 'Verify that new means not owned; otherwise retain the qualifier'
+    if 'loss' in facts and matches(_LOSE_ITEM) and not re.search(r"\b(?:not|never|no|nicht|pas|não)\b|n['’]t\b", dst, re.I):
+        return 'semantic_opportunity_changed', 'Losing the opportunity is not losing an owned reward'
+    if 'receive' in facts and matches(_REVERSED_TRADE):
+        return 'semantic_exchange_direction_changed', 'Missing card is the output, not the cost'
+    return None
+
+
+def mechanic_issues(src: str, dst: str, lang: str, *, primary_en: str = "") -> list[tuple[str, str]]:
+    """Visible text only; complex multi-clause conditions still need independent review."""
+    lang = {'vn': 'vi', 'id': 'idn'}.get(lang, lang)
+    periods = _LIMIT_PERIODS.get(lang)
+    facts = _visible_facts(src) if not primary_en else {}
+    period = facts.get('purchase_period')
+    if period and periods:
+        expected = {'赛季': 0, '日': 1, '天': 1, '周': 2, '星期': 2, '月': 3, '永久': 4}[period]
+        found = {i for i, pattern in enumerate((*periods, _PERMANENT[lang])) if re.search(rf'\b(?:{pattern})\b', dst, re.I)}
+        if found and expected not in found:
+            return [('semantic_limit_period_changed', f'Purchase cap period conflicts with {period}')]
+        bare = re.sub(r'%[ds]', ' ', dst).strip()
+        if not found and re.fullmatch(rf'(?:{_BARE_LIMIT[lang]})?[\s:：/／×\d()（）]*', bare, re.I):
+            return [('semantic_limit_period_missing', f'Standalone cap lost its qualifier: {period}')]
+    elif facts and (issue := _reward_issue(facts, dst, lang)):
+        return [issue]
+    return []
+
+
+def gameplay_issues(source: str, target: str, lang: str) -> list[tuple[str, str]]:
+    language = lang.lower().replace('_', '-').split('-')[0]
+    return [i for i in mechanic_issues(visible_text(source), visible_text(target), language) if i[0] in GAMEPLAY_CHECKS]
+
+
+def validate_gameplay(row: dict, lang: str, target: str) -> None:
+    source = str(row.get('cn') or row.get('source') or '')
+    if source and row.get('source_mode') != 'en' and (issues := gameplay_issues(source, target, lang)):
+        raise ValueError(f'gameplay facts require correction or review: {issues}')
+
+
+def semantic_constraint_issues(source: str, target: str, lang: str, *, primary_en: str = "") -> list[tuple[str, str]]:
     lang = lang.lower().replace('_', '-').split('-')[0]
-    if lang not in CONDITION_VERBS:
-        return []
     src, dst = visible_text(source), visible_text(target)
+    issues = mechanic_issues(src, dst, lang, primary_en=primary_en)
+    if lang not in CONDITION_VERBS:
+        return issues
     if not dst.strip():
         return []  # Empty targets have their own structural blocker.
-    issues = []
     for entity, words in ENTITY_WORDS.items():
         for match in re.finditer(re.escape(entity) + r'\s*(\d+)', src, re.I):
             number = int(match[1])

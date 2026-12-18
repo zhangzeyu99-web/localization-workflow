@@ -7,7 +7,9 @@ import re
 
 import pandas as pd
 
-from utils.variable_checker import check_all as check_variables
+from utils.variable_checker import CheckResult, check_all as check_variables
+from utils.localization_tradeoffs import ui_layout
+from utils.semantic_constraints import gameplay_issues
 from utils.term_checker import TERM_REVIEW_ISSUE_TYPES, check_term_hit, check_chinese_residue
 from utils.pattern_detector import detect_patterns
 from utils.ui_detector import is_ui_text
@@ -39,7 +41,7 @@ class RowState:
         'short_text_length_policy', 'short_text_source_len',
         'short_text_target_len', 'short_text_budget',
         'name_type', 'name_policy',
-        'source_mode', 'reference_en', 'reference_en_status',
+        'source_mode', 'reference_en', 'reference_en_status', 'text_type',
     )
 
     def __init__(self, row_id: RowId, original: str, translation: str):
@@ -64,6 +66,7 @@ class RowState:
         self.source_mode = 'cn'
         self.reference_en = ''
         self.reference_en_status = 'not_requested'
+        self.text_type = ''
 
 
 def _coerce_row_id(value) -> RowId | None:
@@ -208,11 +211,15 @@ def _run_ui_detection(states: dict[RowId, RowState]):
 
 def _run_ui_length_checks(states: dict[RowId, RowState], lang: str):
     for state in states.values():
+        layout = ui_layout({"cn": state.original, "text_type": state.text_type})
+        if layout is False:
+            continue
+        is_ui = state.is_ui if layout is None else layout
         assessment = assess_ui_length(
             row_id=state.row_id,
             original=state.original,
             translation=state.fixed_translation,
-            is_ui=state.is_ui,
+            is_ui=is_ui,
             lang=lang,
         )
         if assessment:
@@ -224,7 +231,7 @@ def _run_ui_length_checks(states: dict[RowId, RowState], lang: str):
             row_id=state.row_id,
             original=state.original,
             translation=state.fixed_translation,
-            is_ui=state.is_ui,
+            is_ui=is_ui,
             lang=lang,
         ):
             state.issues.append(issue)
@@ -236,12 +243,17 @@ def _run_ui_length_checks(states: dict[RowId, RowState], lang: str):
 
 def _run_readability_checks(states: dict[RowId, RowState], lang: str):
     for state in states.values():
-        for issue in check_readability(
+        issues = check_readability(
             row_id=state.row_id,
             original=state.original,
             translation=state.fixed_translation,
             lang=lang,
-        ):
+            text_type=state.text_type or state.name_type,
+        )
+        if state.source_mode != 'en':
+            issues.extend(CheckResult(state.row_id, kind, 'error', reason, state.original, state.fixed_translation)
+                          for kind, reason in gameplay_issues(state.original, state.fixed_translation, lang))
+        for issue in issues:
             state.issues.append(issue)
             state.needs_human_review = True
             state.human_review_reason = issue.message
@@ -304,6 +316,7 @@ def rerun_quality_review(
         new_state.source_mode = state.source_mode
         new_state.reference_en = state.reference_en
         new_state.reference_en_status = state.reference_en_status
+        new_state.text_type = state.text_type
         refreshed[row_id] = new_state
 
     _run_surface_fixes(refreshed, auto_fix=True, lang=lang)
@@ -387,6 +400,8 @@ def prepare_ai_review(
             item['ui_length_source_len'] = int(s.short_text_source_len)
             item['ui_length_target_len'] = int(s.short_text_target_len)
             item['ui_length_budget'] = int(s.short_text_budget)
+        if s.text_type:
+            item['text_type'] = s.text_type
         if s.name_type:
             item['name_type'] = s.name_type
             item['name_policy'] = dict(s.name_policy)

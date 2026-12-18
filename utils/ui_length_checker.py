@@ -119,18 +119,21 @@ def compute_ui_length_budget(source_length: int, lang: str = "en") -> int:
 def assess_ui_length(
     row_id: int,
     original: str,
-    translation: str,
+    translation: str | None,
     is_ui: bool,
     lang: str = "en",
 ) -> UILengthAssessment | None:
-    if not is_short_text_candidate(original, translation):
+    # None means a preflight with no draft. Empty strings remain invalid targets.
+    probe = original if translation is None else translation
+    if not is_short_text_candidate(original, probe):
         return None
 
     source_length = visible_text_length(original)
+    translation = translation or ""
     target_length = visible_text_length(translation)
     budget = compute_ui_length_budget(source_length, lang=lang)
 
-    if _looks_like_numbered_proper_name(original, translation):
+    if _looks_like_numbered_proper_name(original, probe):
         return UILengthAssessment(
             row_id=row_id,
             source_length=source_length,

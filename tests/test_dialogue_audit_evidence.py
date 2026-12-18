@@ -175,7 +175,9 @@ def test_scene_target_evidence_reaches_real_review_audit_and_survives_revert(tmp
             return [{'review_key':row['review_key'],'lang':'DE',
                      'decision':'ACCEPT' if row['status']=='KEEP' else 'REVERT',
                      'final':row['current'], 'reason':'Tisch is masculine.',
-                     'semantic_check':{'source_meaning':'The table.','final_meaning':'The table.',
+                     'independent_target_reading':{'text':row['current'], 'meaning':row['current'],
+                                                   'predicate_object':'table', 'tone':'neutral'},
+                     'semantic_check':{'target_text':row['current'], 'source_meaning':row['cn'], 'final_meaning':row['cn'],
                                        'meaning_preserved':True,'roles_preserved':True,'tone_preserved':True}}
                     for row in rows]
 

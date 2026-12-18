@@ -29,8 +29,12 @@ from utils.source_reference import (
 )
 from utils.term_checker import _select_longest_source_terms
 from utils.text_normalize import extract_vars, strip_tags_and_vars
+from utils.localization_tradeoffs import (
+    compact_budget, copy_role, declared_type, role_guidance, type_columns, validate_review_length,
+)
+from utils.semantic_constraints import validate_gameplay
 from utils.ui_detector import is_ui_text
-from utils.ui_length_checker import assess_ui_length, is_short_text_candidate
+from utils.ui_length_checker import is_short_text_candidate
 
 
 _CJK_RE = re.compile(r"[\u3400-\u9fff]")
@@ -130,6 +134,7 @@ def prepare_translation_harness(
     source_mode = normalize_source_mode(source_mode)
 
     df, col_map = read_language_file(str(input_path))
+    types = type_columns(df.columns)
     resolved_lang_index = resolve_language_index(col_map, lang, lang_index)
     pairs = get_text_pairs(df, col_map, lang_index=resolved_lang_index)
     term_lookup = _load_term_base(str(term_base_path) if term_base_path else None, lang=lang)
@@ -172,8 +177,11 @@ def prepare_translation_harness(
         term_hits = _term_hits(source, term_lookup)
         name_type = resolve_name_type(source, term_lookup)
         name_policy = build_name_policy(name_type, lang=lang)
-        text_type = name_type or classify_text(source, current_target)
-        ui_meta = _build_ui_length_meta(row_id, source, current_target, lang=lang)
+        purpose = declared_type(df.loc[pair_index].values, types) if types != (None, None) else ""
+        text_type = purpose or name_type or classify_text(source, current_target)
+        typed = {"source": source, "text_type": text_type, "id": row_id, "source_mode": source_mode}
+        role = copy_role(typed)
+        ui_meta = _build_ui_length_meta(typed, current_target, lang)
         rows.append(
             {
                 "id": row_id,
@@ -185,6 +193,7 @@ def prepare_translation_harness(
                 "reference_en_status": reference_en_status,
                 "current_target": current_target,
                 "text_type": text_type,
+                "copy_role": role,
                 "placeholders": extract_vars(source),
                 "tags": _extract_tags(source),
                 "newline_shape": _newline_shape(source),
@@ -193,7 +202,7 @@ def prepare_translation_harness(
                 "name_type": name_type,
                 "name_policy": name_policy,
                 "style_hint": style_hint,
-                "language_quality_policy": localization_quality_policy(lang),
+                "language_quality_policy": localization_quality_policy(lang) + role_guidance([role]),
                 "language_quality_policy_version": QUALITY_POLICY_VERSION,
                 "cache_hit": bool(cached_translation),
                 "cached_translation": cached_translation,
@@ -280,7 +289,7 @@ def apply_translation_response(
     expected_ids = [_coerce_row_id(row["id"]) for row in workpack]
     responses = parse_translation_response(response_path)
     _validate_response_ids(expected_ids, responses)
-    _validate_response_surface(workpack, responses)
+    _validate_response_surface(workpack, responses, lang)
 
     final_path = output_dir / f"{input_path.stem}_\u6700\u7ec8\u7248.xlsx"
     if final_path.exists():
@@ -423,9 +432,8 @@ def _looks_like_source_seed(target: str, lang: str) -> bool:
     return lang != "ja"
 
 
-def _build_ui_length_meta(row_id: RowId, source: str, target: str, lang: str = "en") -> dict[str, Any] | None:
-    is_ui, _, _ = is_ui_text(source, target)
-    assessment = assess_ui_length(row_id, source, target, is_ui=is_ui, lang=lang)
+def _build_ui_length_meta(row: dict, target: str, lang: str) -> dict[str, Any] | None:
+    assessment = compact_budget(row, lang, target or None)
     if not assessment:
         return None
     return {
@@ -529,7 +537,7 @@ def _validate_response_ids(expected_ids: list[RowId | None], responses: dict[Row
         raise ValueError("response ID order differs from manifest")
 
 
-def _validate_response_surface(workpack: list[dict[str, Any]], responses: dict[RowId, str]) -> None:
+def _validate_response_surface(workpack: list[dict[str, Any]], responses: dict[RowId, str], lang: str = "") -> None:
     for row in workpack:
         row_id = _coerce_row_id(row["id"])
         if row_id is None:
@@ -560,6 +568,9 @@ def _validate_response_surface(workpack: list[dict[str, Any]], responses: dict[R
                     if kind in format_types]
         if failures:
             raise ValueError(f'format integrity failed for ID {row_id}: {failures}')
+        if lang:
+            validate_review_length(row, lang, row.get("current_target", ""), translation)
+            validate_gameplay(row, lang, translation)
 
 
 def _write_translations_to_workbook(workbook_path: Path, responses: dict[RowId, str], lang_index: int) -> None:

@@ -20,7 +20,8 @@ from openpyxl import load_workbook
 from utils.language_config import normalize_language_code
 from utils.name_policy import evaluate_name_translation, find_name_collisions, resolve_name_type
 from utils.punctuation_policy import punctuation_issues
-from utils.readability_checker import TEXT_TYPE_HEADERS, check_readability
+from utils.readability_checker import check_readability
+from utils.localization_tradeoffs import declared_type, type_columns
 from utils.review_consistency import GROUP_HARD_ISSUES, group_issues, history_issues, load_history_rows, normalized
 from utils.quality_harness_rules import (  # noqa: F401  (re-exported)
     BROKEN_BULLET_PATTERN,
@@ -242,9 +243,8 @@ def scan_workbook(
             id_col, src_col, tgt_col = _detect_columns(ws, lang=lang)
             if src_col is None or tgt_col is None:
                 continue
-            type_col = next((i for i, value in enumerate(ws[1])
-                             if str(value.value or '').strip().lower() in TEXT_TYPE_HEADERS), None)
-            max_col = max(c for c in (id_col, src_col, tgt_col, type_col) if c is not None) + 1
+            types = type_columns(value.value for value in ws[1])
+            max_col = max(c for c in (id_col, src_col, tgt_col, *types) if c is not None) + 1
             numbered_rows: list[dict] = []
             name_rows: list[dict] = []
             for row_index, row in enumerate(
@@ -267,10 +267,10 @@ def scan_workbook(
                     'translation': target,
                 })
                 name_type = resolve_name_type(source, name_type_lookup)
-                text_type = str(row[type_col] or '') if type_col is not None else ''
+                text_type = declared_type(row, types)
                 row_issues = check_row(row_id, source, target, lang=lang, punctuation_mode=punctuation_mode,
                                        text_type=text_type or name_type)
-                row_issues.extend(_check_ui_length(row_id, source, target, lang=lang))
+                row_issues.extend(_check_ui_length(row_id, source, target, lang, text_type))
                 if name_type:
                     row_issues.extend(
                         evaluate_name_translation(
@@ -427,9 +427,9 @@ def scan_cache_surface(rows: list[dict], target_langs: list[str]) -> dict:
             prev_record = sheet_records[-1] if sheet_records else None
             sheet_records.append(record)
             result.rows_scanned += 1
-            issues = check_readability(record['id'], source, target, lang=lang,
-                                       text_type=_extract_row_text_type(row))
-            issues += _check_ui_length(record['id'], source, target, lang)
+            text_type = _extract_row_text_type(row)
+            issues = check_readability(record['id'], source, target, lang=lang, text_type=text_type)
+            issues += _check_ui_length(record['id'], source, target, lang, text_type)
             issues += _check_surface_regressions(record['id'], source, target, lang)
             if any(issue.check_type == 'internal_token_leak' for issue in issues):
                 issues = [issue for issue in issues if issue.check_type != 'opaque_abbreviation']

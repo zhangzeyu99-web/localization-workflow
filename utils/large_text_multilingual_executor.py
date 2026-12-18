@@ -23,10 +23,11 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from utils.ai_checker import SHORT_TRANSLATION_REVIEW_POLICY
-from utils.localization_quality_policy import QUALITY_POLICY_VERSION, localization_quality_policy
+from utils.localization_quality_policy import QUALITY_POLICY_VERSION, localization_quality_policy, source_context
 from utils.quality_harness_terms import is_fixed_glossary_seed
 from utils.relay_wire_integrity import has_literal_fragment, wire_markers_changed
-from utils.review_ui_budget import review_payload
+from utils.localization_tradeoffs import role_payload, transport_row, validate_review_length
+from utils.semantic_constraints import validate_gameplay
 from utils.large_text_multilingual_runner import load_manifest, save_manifest
 from utils.workflow_progress import update_progress
 from utils.structured_text_template import (
@@ -426,7 +427,7 @@ class OpenAICompatibleClient:
         raise urllib.error.HTTPError(url, resp.status, resp.reason, resp.headers, io.BytesIO(raw))
 
     def _chat_json(self, system: str, user_payload: dict[str, object], *, stage: str = "chat") -> object:
-        wire_payload, guidance = review_payload(user_payload, stage)
+        wire_payload, guidance = role_payload(user_payload, stage)
         system += guidance
         raw_user_chars = len(json.dumps(wire_payload, ensure_ascii=False))
         compact, used_shared, used_fragments = _prepare_wire_payload(wire_payload)
@@ -784,7 +785,7 @@ def _request_signature(row: dict[str, Any]) -> str:
             "source_mode": row.get("source_mode", "cn"),
             "reference_en": row.get("reference_en", ""),
             "reference_en_status": row.get("reference_en_status", "not_requested"),
-            "context": row.get("context", ""),
+            "context": source_context(row),
             "term_hits": row.get("term_hits") or [],
         },
         ensure_ascii=False,
@@ -802,7 +803,7 @@ def _request_row(row: dict[str, Any], request_key: str) -> dict[str, object]:
         "source_mode": str(row.get("source_mode") or "cn"),
         "reference_en": str(row.get("reference_en") or ""),
         "reference_en_status": str(row.get("reference_en_status") or "not_requested"),
-        "context": row.get("context") or "",
+        "context": source_context(row),
         "protected_tokens": row.get("tokens") or [],
         "term_hits": row.get("term_hits") or [],
     }
@@ -819,6 +820,11 @@ def _template_request_row(
         if isinstance(hit, dict)
         and str(hit.get("source") or hit.get("CN") or hit.get("term") or "") in slot.source
     ]
+    context = source_context(row)
+    if isinstance(context, dict) and context.get('text_type'):
+        slot_context = {**context, "segment_source_context": slot.context}
+    else:
+        slot_context = f"{context or ''}; structured text segment; {slot.context}"
     return {
         "request_key": request_key,
         "cn": slot.source,
@@ -826,16 +832,22 @@ def _template_request_row(
         "source_mode": "cn",
         "reference_en": "",
         "reference_en_status": "not_requested",
-        "context": f"{row.get('context') or ''}; structured text segment; {slot.context}",
+        "context": slot_context,
         "protected_tokens": [],
         "term_hits": term_hits,
     }
+
+
+def _validate_draft(row: dict, lang: str, value: str) -> None:
+    validate_review_length(row, lang, "", value)
+    validate_gameplay(row, lang, value)
 
 
 def _validate_response(
     requested: list[dict[str, object]],
     response: list[dict[str, object]],
     target_langs: list[str],
+    *, structural_only: bool = False,
 ) -> dict[str, dict[str, str]]:
     requested_keys = {str(row["request_key"]) for row in requested}
     response_keys = {str(row.get("request_key") or "") for row in response}
@@ -875,6 +887,9 @@ def _validate_response(
             integrity = json_structure_issues(source, normalized[lang])
             if integrity:
                 raise ValueError(f"translation JSON integrity failed for {request_key}/{lang}: {integrity}")
+            # A supplied baseline must reach proofreading even when it needs a correction.
+            if not structural_only:
+                _validate_draft(trusted_by_key[request_key], lang, normalized[lang])
         validated[request_key] = {lang: normalized[lang] for lang in target_langs}
     return validated
 
@@ -891,24 +906,30 @@ def _partition_requests(
     max_chars: int,
     compact_contexts: bool = True,
     output_languages: int = 0,
+    stage: str = "translate",
+    target_langs=(),
 ) -> list[list[dict[str, object]]]:
     batches: list[list[dict[str, object]]] = []
     current: list[dict[str, object]] = []
+    wire_rows = []
     current_chars = 0
     current_output = 0
     for row in rows:
-        row_chars = len(json.dumps(row, ensure_ascii=False, separators=(",", ":")))
+        wire_row = transport_row(row, stage, target_langs) if compact_contexts else row
+        row_chars = len(json.dumps(wire_row, ensure_ascii=False, separators=(",", ":")))
         over_chars = current_chars + row_chars > max_chars
         if compact_contexts and current and over_chars and len(current) < max_rows:
-            candidate, _, _ = _prepare_wire_payload({'rows': [*current, row]})
+            candidate, _, _ = _prepare_wire_payload({'rows': [*wire_rows, wire_row]})
             over_chars = len(json.dumps(candidate, ensure_ascii=False, separators=(',', ':'))) > max_chars
         output_chars = (80 + output_languages * (24 + 3 * len(str(row.get('cn', ''))))) if output_languages else 0
         if current and (len(current) >= max_rows or over_chars or current_output + output_chars > max_chars):
             batches.append(current)
             current = []
+            wire_rows = []
             current_chars = 0
             current_output = 0
         current.append(row)
+        wire_rows.append(wire_row)
         current_chars += row_chars
         current_output += output_chars
     if current:
@@ -934,7 +955,13 @@ def _cached_requests(
             languages = list((row.get('translations') or {}).keys())
             if not languages or set(languages) - set(target_langs):
                 continue
-            value = _validate_response([by_key[key]], [row], languages)[key]
+            value = _validate_response([by_key[key]], [row], languages, structural_only=True)[key]
+            # Old drafts may predate a new copy check. Only requeue the failing cells.
+            for lang in languages:
+                try:
+                    _validate_draft(by_key[key], lang, value[lang])
+                except ValueError:
+                    del value[lang]
             existing = cached.setdefault(key, {})
             if any(lang in existing and existing[lang] != text for lang, text in value.items()):
                 raise ValueError(f'conflicting translation checkpoints for {key}')
@@ -1066,7 +1093,7 @@ def translate_manifest(
                 seeded[signature] = _validate_response(
                     [_request_row(row, signature)],
                     [{'request_key': signature, 'translations': {lang: normalized_seed[lang] for lang in target_langs}}],
-                    target_langs,
+                    target_langs, structural_only=True,
                 )[signature]
             else:
                 representatives.setdefault(signature, row)
@@ -1098,7 +1125,7 @@ def translate_manifest(
             if relay_config is None:
                 raise ValueError("relay_config is required when client is not injected")
             client = OpenAICompatibleClient(relay_config, runtime=RelayRuntime(work_dir, limit=min(5, workers)))
-        partition_options = {'output_languages': len(target_langs)}
+        partition_options = {'output_languages': len(target_langs), 'target_langs': target_langs}
         if not isinstance(client, OpenAICompatibleClient):
             partition_options['compact_contexts'] = False
         smoke_size = min(20, batch_size)
@@ -1209,6 +1236,9 @@ def translate_manifest(
         for row, signature in zip(items, row_signatures, strict=True):
             if signature not in resolved:
                 raise ValueError(f"missing translation for source row {row.get('key')}")
+            if signature in rebuilt:
+                for lang, value in resolved[signature].items():
+                    _validate_draft(row, lang, value)
             output_rows.append({**row, "translations": resolved[signature]})
 
         cache_path = work_dir / "initial_cache.jsonl"

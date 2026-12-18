@@ -1,5 +1,8 @@
 """Language guidance learned from reviewed copy; project names stay in private glossaries."""
 
+import json
+import re
+
 QUALITY_POLICY_VERSION = "native-baseline-v3-shared-name-terms"
 TRANSLATION_ERROR_VALUES = frozenset({
     "#N/A", "#REF!", "#VALUE!", "#DIV/0!", "#NAME?", "#NUM!", "#NULL!", "#SPILL!", "#CALC!",
@@ -31,7 +34,10 @@ UI_BREVITY_POLICY = (
     "limit as per period, not as a one-off duration; a bare total does not mean a permanent cap. "
     "Only omit information that is redundant or already clear from verified context. Use approved or established game "
     "shorthand only when clear in the target language. In prose, remove filler while preserving "
-    "rules and voice; do not apply UI budgets to dialogue or mail. Use explicit hard limits only "
+    "rules and voice; do not apply UI budgets to dialogue or mail. For counters, purchase limits, "
+    "gameplay and pricing, use fewer words unless needed to preserve the facts. Keep guarantees, "
+    "eligibility, exchange direction and losing a chance vs losing an owned reward distinct. "
+    "Use explicit hard limits only "
     "for their assigned fields and languages; do not infer one from source length. Never clip "
     "words, drop necessary meaning, or change protected syntax to fit. In review, use the supplied "
     "short suggestion as the baseline if specified, otherwise use the current translation. Keep "
@@ -52,6 +58,51 @@ VIETNAMESE_REVIEW_POLICY = (
 )
 
 
+_NARRATIVE_TYPES = frozenset({
+    "dialogue", "dialogue line", "story dialogue", "narrative", "narration", "cutscene", "dossier description",
+    "剧情对白", "剧情台词", "剧情说明", "剧情叙述", "档案描述", "对白", "台词", "旁白", "心声",
+})
+
+
+def purpose_fields(row: dict) -> tuple[dict, str]:
+    """Read explicit types before container defaults; keep scene notes out of routing."""
+    context = row.get("context")
+    if isinstance(context, str):
+        if context.lstrip().startswith("{"):
+            try:
+                context = json.loads(context)
+            except ValueError:
+                context = {}
+        else:
+            context = {"type": context}
+    if not isinstance(context, dict):
+        context = {}
+    if isinstance(context.get("segment_context"), dict):
+        context = context["segment_context"]
+    kind = row.get("text_type") or context.get("text_type") or context.get("type")
+    return context, str(kind or "").strip()
+
+
+def split_purpose(value: str) -> tuple[str, str]:
+    parts = re.split(r"[:：|｜]", value, maxsplit=1)
+    return parts[0].strip().casefold(), parts[1].strip() if len(parts) > 1 else ""
+
+
+def source_context(row: dict):
+    """Keep an explicit top-level type when building V2 signatures and request rows."""
+    raw = row.get("context") or ""
+    if not row.get("text_type"):
+        return raw
+    context, value = purpose_fields(row)
+    return {**context, "text_type": value}
+
+
+def requires_narrative_review(row: dict) -> bool:
+    """Only the declared head, never a scene description or an adjacent line, selects prose."""
+    _, value = purpose_fields(row)
+    return split_purpose(value)[0] in _NARRATIVE_TYPES
+
+
 def localization_quality_policy(languages) -> str:
     if isinstance(languages, str):
         languages = [languages]
@@ -63,7 +114,6 @@ def localization_quality_policy(languages) -> str:
 
 def requires_name_semantic_check(row: dict) -> bool:
     """Use explicit types or an exact glossary name, never source length/word shapes."""
-    import json
     from utils.name_policy import classify_name_type
     from utils.quality_harness_terms import CHARACTER_NAME_CATEGORIES
 

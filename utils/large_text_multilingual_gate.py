@@ -588,7 +588,8 @@ def pair_integrity_issues(row: dict[str, Any], lang: str, target: str, punctuati
     if missing:
         issues.append(("number_missing", f"missing numeric value(s): {sorted(str(value) for value in missing)}"))
     issues.extend(quantity_issues(source, target, lang))
-    issues.extend(semantic_constraint_issues(source, target, lang))
+    primary_en = str(row.get("translation_source") or row.get("reference_en") or "") if row.get("source_mode") == "en" else ""
+    issues.extend(semantic_constraint_issues(source, target, lang, primary_en=primary_en))
     from utils.variable_checker import check_bbcode_tags, check_newlines
     issues.extend((issue.check_type, issue.message) for issue in check_bbcode_tags(0, source, target) + check_newlines(0, source, target))
     if source.count('\n') != target.count('\n'):

@@ -212,6 +212,7 @@ _WORD_PATTERN = re.compile(r"[A-Za-z][A-Za-z']*")
 TEXT_TYPE_HEADERS = {'文本类型', '文案类型', 'text_type', 'texttype'}
 _TITLE_TEXT_TYPES = {
     'title', 'chapter_title', 'quest_title', 'skill_name', 'item_name', 'feature_name',
+    'chapter title', 'story title', 'ui title', 'ui_title', 'activity title', 'compact title',
     'ui_skill_name', 'ui_location_name', 'ui_building_name',
     '标题', '章节标题', '任务标题', '技能名', '道具名', '功能名',
 }
@@ -368,7 +369,7 @@ def check_readability(
         ))
 
     raw_text_type = str(text_type or '').strip().lower()
-    primary_text_type = re.split(r'[；;|/]', raw_text_type, maxsplit=1)[0].strip()
+    primary_text_type = re.split(r'[；;|｜/:：]', raw_text_type, maxsplit=1)[0].strip()
     is_title = (
         raw_text_type in _TITLE_TEXT_TYPES
         or primary_text_type in _TITLE_TEXT_TYPES
