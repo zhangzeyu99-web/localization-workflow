@@ -1,5 +1,10 @@
 # 本地化工作流执行线程 Handoff
 
+## 编辑取舍
+
+- 非必要时少写几个词。没有明确收益就保留短译。剧情保留同场、说话人和物理行依据，不从相邻位置猜角色。
+- 复核精简时单看误删事实、好短译被扩写和有依据的改短。剧情说明同场连读覆盖，不把类型命中当质量通过。若本批有获准复用的研发案例，按 [V2](LARGE_TEXT_MULTILINGUAL_WORKFLOW_V2.md) 核对范围和实际绑定数；没有案例不补填。
+
 ## 中转 API 稳定执行入口
 
 大文本新译和已有译文校对统一按 `RELAY_STABLE_EXECUTION.md` 执行。API 总并发默认4、最多5；初译、reviewer、auditor 共用上限，失败不回退 Codex 批量审读。已有译文使用 runner 的 `--task-mode review`；恢复用 `resume --manifest`，查状态用 `status --manifest`。已验收缓存不清空；仅明确诊断后使用 `--retry-failed` 重开耗尽预算的失败项。本入口不新增远端回填授权。

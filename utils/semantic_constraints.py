@@ -68,7 +68,7 @@ _UNCERTAIN_REWARD = {
     'ru': r'шанс|возможно|не гарантирован\w*',
 }
 _NEW_ONLY = {
-    'en': r'new card', 'de': r'neue karte', 'fr': r'nouvelle carte', 'es': r'carta nueva|nueva carta',
+    'en': r'new card', 'de': r'neue karte', 'fr': r'nouvelle carte|carte (?:nouvelle|inédite)', 'es': r'carta nueva|nueva carta',
     'pt': r'carta nova|nova carta', 'ru': r'новая карта|новую карту',
 }
 _MISSING_CARD = {

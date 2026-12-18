@@ -27,7 +27,10 @@ SOURCE_REVIEW_POLICY = (
 )
 
 UI_BREVITY_POLICY = (
-    "For new text and necessary fixes, default to compact, natural wording for clear UI roles: "
+    "Ask even below the limit: can players read this faster with fewer words and the same meaning? "
+    "Remove boilerplate, repeated subjects and verified on-screen duplication only when clearer. "
+    "Keep equally readable originals; do not trade voice, humour or clarity for a shorter synonym. "
+    "Default to compact, natural wording for clear UI roles: "
     "buttons, badges, tabs, labels, status/error prompts, and counters. Keep necessary actions, "
     "objects, scope, counts, and counter token order and separators. For a limit counter, keep a "
     "short limit label unless the visible UI already identifies it as a cap. Express a repeating "
@@ -57,6 +60,12 @@ VIETNAMESE_REVIEW_POLICY = (
     "replacement; for example, discovering is 'phát hiện', not 'gửi hiện'.\n"
 )
 
+
+NARRATIVE_REVIEW_POLICY = (
+    "Read adjacent turns together: preserve setup, misunderstanding, self-correction, sarcasm, "
+    "flirtation, threat intensity and each speaker's voice where present. Preserve the effect "
+    "without explaining a joke, inventing a punchline or making a serious line playful. "
+)
 
 _NARRATIVE_TYPES = frozenset({
     "dialogue", "dialogue line", "story dialogue", "narrative", "narration", "cutscene", "dossier description",
@@ -95,6 +104,12 @@ def source_context(row: dict):
         return raw
     context, value = purpose_fields(row)
     return {**context, "text_type": value}
+
+
+def is_spoken_turn(row: dict) -> bool:
+    return split_purpose(purpose_fields(row)[1])[0] in {
+        "dialogue", "dialogue line", "story dialogue", "剧情对白", "剧情台词", "对白", "台词",
+    }
 
 
 def requires_narrative_review(row: dict) -> bool:

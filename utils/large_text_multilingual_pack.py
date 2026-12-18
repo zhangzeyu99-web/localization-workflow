@@ -14,6 +14,7 @@ from utils.language_config import (
     SOURCE_HEADERS, normalize_language_code, target_header_candidates, variant_header_candidates, workbook_headers,
 )
 from utils.large_text_multilingual_gate import protected_tokens
+from utils.localization_context import apply_feedback
 from utils.localization_quality_policy import requires_narrative_review, split_purpose
 from utils.localization_tradeoffs import declared_type, type_columns
 from utils.quality_harness_terms import (
@@ -285,6 +286,8 @@ def prepare_pack(
     task_mode: str = "translate",
     style_hint: str = "",
     retranslate_marked: bool = False,
+    lqa_evidence: Path | None = None,
+    lqa_scope: str | None = None,
 ) -> PackArtifacts:
     started = time.perf_counter()
     target_langs = [str(lang).upper() for lang in target_langs]
@@ -321,6 +324,13 @@ def prepare_pack(
                         ("addressee", {"说话对象", "受话人", "addressee"}),
                     ) if len(hits := [i for i, h in enumerate(headers) if h in aliases]) == 1
                 }
+                binding_columns = {}
+                if lqa_evidence:
+                    for field, aliases in (("screen", {"界面", "界面位置", "screen", "screen_id"}),
+                                           ("locale", {"地区语言", "locale"})):
+                        hits = [i for i, header in enumerate(headers) if header in aliases]
+                        if hits:
+                            binding_columns[field] = hits[0] if len(hits) == 1 else None
                 marker_cols = [
                     i for i, header in enumerate(headers)
                     if header in _RETRANSLATE_HEADER_CANDIDATES or header in _RETRANSLATE_NOTE_HEADERS
@@ -423,9 +433,27 @@ def prepare_pack(
                         "translations": current_translations,
                         **({"retranslate_marked": True} if row_marked else {}),
                     }
+                    if lqa_evidence:
+                        if id_col is None or id_col >= len(values) or row_id in (None, ""):
+                            row["_missing_business_id"] = True
+                        for field, index in binding_columns.items():
+                            val = "" if index is None or index >= len(values) else str(values[index] or "").strip()
+                            if index is None or val:
+                                row["_binding_" + field] = "" if val.startswith("=") else val
                     rows.append(row)
         finally:
             workbook.close()
+
+    # Cases and dialogue turns use workbook basenames, not private absolute paths.
+    if len({path.name.casefold() for path in inputs}) != len(inputs) and (
+            lqa_evidence or any(requires_narrative_review(row) for row in rows)):
+        raise ValueError("Ambiguous workbook names for editorial cases or dialogue context")
+
+    feedback = apply_feedback(rows, lqa_evidence, lqa_scope, target_langs)
+    if lqa_evidence:
+        for row in rows:
+            for field in ("_binding_screen", "_binding_locale", "_missing_business_id"):
+                row.pop(field, None)
 
     work_dir.mkdir(parents=True, exist_ok=True)
     items_path = work_dir / "items.jsonl"
@@ -480,6 +508,7 @@ def prepare_pack(
                 "source_mode": source_mode,
                 "retranslate_marker_policy": RETRANSLATE_MARKER_POLICY,
                 "style_hint": style_hint,
+                **({"lqa_reference_counts": feedback} if lqa_evidence else {}),
                 "english_reference_status": (
                     EnglishReferenceStatus(
                         column=english_column_name,

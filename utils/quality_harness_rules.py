@@ -96,6 +96,7 @@ class HarnessResult:
     issue_counts: Counter = field(default_factory=Counter)
     issues: list[dict] = field(default_factory=list)
     failures: list[dict] = field(default_factory=list)
+    review_metrics: Counter = field(default_factory=Counter)
 
     def to_dict(self) -> dict:
         return {
@@ -105,6 +106,7 @@ class HarnessResult:
             'issue_counts': dict(self.issue_counts),
             'issues': self.issues,
             'failures': self.failures,
+            **({'review_metrics': dict(self.review_metrics)} if self.review_metrics else {}),
         }
 
 

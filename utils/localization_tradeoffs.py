@@ -39,7 +39,8 @@ _GUIDANCE = {
     "name": "Keep the object and distinguishing modifier. Remove filler, not identity or official names.",
     "rule": "Use fewer words, keeping trigger, actor, target, count, effect, exceptions and timing. No badge word budget.",
     "commerce": "Be concise without obscuring eligibility, price, odds, entitlement or exclusions.",
-    "story": "Preserve voice, referents, uncertainty and strength of intent. Keep narration distinct from spoken lines.",
+    "story": "Preserve voice, referents, intent and delivery. Keep setups and corrections in their own turns; "
+             "retain the effect, not the literal pun. Keep narration distinct from spoken lines.",
     "notice": "Standalone copy: keep dates, actions, consequences and exceptions; remove only filler.",
     "title": "Keep the distinguishing image or theme. Do not turn a heading into an instruction.",
     "profile": "Describe the character and their actual role; not a spoken line.",
@@ -180,6 +181,9 @@ def role_payload(payload: dict, stage: str) -> tuple[dict, str]:
     rows = [transport_row(row, stage, payload.get("target_languages") or ()) for row in payload.get(field) or []]
     roles = [row.get("copy_role", "general") for row in rows]
     guide = role_guidance(roles)
+    if any(purpose_fields(row)[0].get("editorial_hint") for row in rows):
+        guide += (" editorial_hint is a local, language-specific comparison, not an answer, terminology "
+                  "or an exemption. Test the exception first; preserve an effective human draft.")
     if any(row.get("gameplay_facts") for row in rows):
         guide += (" Preserve gameplay_facts from the current source, including implicit conditions."
                   " If a shorter term has no verified equivalent definition, retain the qualifier.")
@@ -187,4 +191,30 @@ def role_payload(payload: dict, stage: str) -> tuple[dict, str]:
         guide += (" ui_length is per language, in visible characters excluding whitespace, tags and variables."
                   " Respect hard budgets even when revising. Soft budgets are advisory. Keep clear abbreviations;"
                   " never expand them just for style or shorten by truncating gameplay conditions.")
+    if stage != "translate" and any(is_compact_copy(row) for row in rows):
+        guide += (" For changed short copy, name the defect repaired or concrete reading benefit. "
+                  "Style or lower character count alone does not qualify.")
     return ({**payload, field: rows}, guide) if guide else (payload, "")
+
+
+def change_kind(before: str, after: str) -> str:
+    if before == after:
+        return "unchanged"
+    delta = visible_text_length(after) - visible_text_length(before)
+    return "expanded" if delta > 0 else "shortened" if delta < 0 else "revised"
+
+
+def validate_new_expansion(row: dict, response: dict, phase: str) -> None:
+    """Require reasons on new decisions only; do not spend requests to reformat old receipts."""
+    if phase == "review":
+        before = (row.get("translations") or {}).get(str(response.get("lang", "")).upper())
+        after = response.get("suggested")
+    else:
+        before = row.get("current")
+        after = response.get("final")
+    if not before or not after or before == after or not is_compact_copy(row):
+        return
+    reason = str(response.get("reason") or "").strip()
+    if re.fullmatch(r"(?:for )?(?:style|polish|uniformity|shorter|fewer words|润色|风格|统一风格|更短)[.!。]?",
+                    reason, re.I):
+        raise ValueError("Keep a good short target or state the concrete defect or reading benefit.")

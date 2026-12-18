@@ -11,6 +11,22 @@
 - 完整术语目标译名命中后，正式 QA 才排除其内部的人名冲突。独立提及仍需核对。普通词沿用首次匹配规则。
 - 表头在大小写归一前区分业务 ID 和印尼语 `id`。双大写 ID 核实连续序号和右侧业务键，旧东南亚表另查 TH/VI 和内容特征。重复语种列或业务键歧义需核实，不得按物理列猜写。
 
+## 编辑取舍：精简、对白与已确认案例
+
+- 限内也检查重复主语、套话和确知的同屏重复。保留合适短译、玩法条件及原有语气；单纯减少字符不算改进。按实际成品核查，`copy_decisions_by_role` 分用途记录保留、改短、改长及等长修改，不是评分。
+- 同场对白只取能可靠定位的相邻话轮，盲读只看目标语和说话人关系，不给原文答案。邻句是参考稿。带 `target_neighbors` 的二审需结合盲读说明回应、铺垫、语气等是否保留（`interaction_preserved` 和 `interaction_reason`），选回原稿也核对。无可靠相邻话轮不强配；不新增全量审校轮次。复查 `proofread_apply_summary.json` 的 `dialogue_effect_cells` 时，区分连读数量与实际修订数。
+- 仅同一工作簿、页、场景内，物理行连续且唯一的明确对白可带入相邻译文。兼容已知 `dialogue: spoken game line in scene <id>, ...` 头，不从场景描述猜用途或补说话人。判断基于当前草稿，相邻行后来有实改时核对最终对话。
+
+### 可选：复用已确认的研发改稿依据
+
+只在已有稿校对需要时给 `run --task-mode review` 或 `prepare-pack --task-mode review` 增加 `--lqa-evidence <本地 JSON> --lqa-scope <项目@版本@地区语言>`。无证据时不传，不增加填表要求。使用 `lqa-context-v1`（`schema`），`scope` 必须和参数相同，指定 `lang`、`workbook` 文件名、`review_revision`，`writeback_approved: false`、`observations: []`。只接收 `editorial_cases` 数组，不导入视频观察或扩展写回权限。不同输入工作簿不能重名。
+
+- 每例只在 `confirmed` 和 `reusable` 均为真时绑定。指定改前稿 `before`、用途 `text_type`、同屏 `screen` 或对白同场 `scene`；`origin`（已确认稿）与 `apply_to`（另一待校稿）分别按 `sheet/key/row/cn/target` 核对当前两行。仅同册同页、同类用途的现译，定位冲突或值已变则重新核实。
+- `kind` 与 `lesson` 对应为 `layout / omit_repeated_label`、`function / preserve_conditions`、`style / keep_spoken_effect`。只给指定语种传原则和反例，不传改稿答案，不改词表，不产生写回权限。源文变化、可疑改短及未经确认的案例只统计。查看 `prepare_stats.json` 中 `lqa_reference_counts` 的 `editorial_bound` 和 `editorial_not_applied`。
+
+- `text_type` 使用拆分后的小写类型头；英文主源和双源还要在两边分别提供当前 `reference_en`。绑定示例见 [范围验证](../tests/test_localization_context.py)。地区葡语必须明确区分 `pt-PT`、`pt-BR`。
+- 离线比较：`scripts/run_quality_harness.py <标注.json> --review-predictions <答复.json> --json`，用唯一名称对齐 `review_cases` 与答复列表，见 [用例](../tests/test_editorial_p1.py)。替代译法未获确认时待复核，不按字符降幅验收。详见 [短译取舍](readability-abbreviation-gate.md)。
+
 ## 分批只补空
 
 原生批次完成后，使用 `scripts/run_large_text_multilingual_runner.py stage-order --input <原表> --manifest <批次一> --manifest <批次二> --target-langs EN,IDN --term-base <术语表> --work-dir <项目_work内新目录> [--edits <定稿.json>]`。只接受同项目、中文主源、同名单页、业务 ID 唯一、各批目标互不重叠的任务。已存在的非空译文原样保护，不处理改译任务。

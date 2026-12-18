@@ -1,4 +1,5 @@
 import pytest
+from narrative_fixtures import narrative_receipts
 
 from utils.large_text_multilingual_proofread import _validate_audit, _review_signature
 
@@ -172,13 +173,12 @@ def test_scene_target_evidence_reaches_real_review_audit_and_survives_revert(tmp
                 assert row['semantic_check_required'] is True
                 assert row['dialogue_evidence']['speaker']=='unknown'
                 assert row['dialogue_evidence']['turns'][0]['translations']['DE']=='Der Tisch.'
+                side, text = ('after', 'Er glänzt.') if row['cn']=='桌子。' else ('before', 'Der Tisch.')
+                assert row['target_neighbors'] == {side: {'text': text, 'speaker': 'unknown'}}
             return [{'review_key':row['review_key'],'lang':'DE',
                      'decision':'ACCEPT' if row['status']=='KEEP' else 'REVERT',
                      'final':row['current'], 'reason':'Tisch is masculine.',
-                     'independent_target_reading':{'text':row['current'], 'meaning':row['current'],
-                                                   'predicate_object':'table', 'tone':'neutral'},
-                     'semantic_check':{'target_text':row['current'], 'source_meaning':row['cn'], 'final_meaning':row['cn'],
-                                       'meaning_preserved':True,'roles_preserved':True,'tone_preserved':True}}
+                     **narrative_receipts(row)}
                     for row in rows]
 
     rows=[{'key':str(i),'source_file':'a.xlsx','sheet':'S','row':i+2,'cn':cn,
@@ -190,6 +190,9 @@ def test_scene_target_evidence_reaches_real_review_audit_and_survives_revert(tmp
                             target_langs=['DE'],workbook_count=1,relay_config=None,proofread_mode='full')
     result=run_deep_proofread(__import__('pathlib').Path(manifest['manifest_path']),initial_cache=path,reviewer=Reviewer(),auditor=Auditor())
     assert result.changed_cells==0 and result.reverted_changes==1
+    applied = [json.loads(line) for line in result.final_cache.read_text(encoding='utf8').splitlines()]
+    assert [r['translations']['DE'] for r in applied] == ['Der Tisch.', 'Er glänzt.']
+    assert json.loads(result.summary_json.read_text(encoding='utf8'))['copy_decisions_by_role']['story'] == {'unchanged': 2}
 
 
 def test_semantic_fixture_reaches_cache_and_audit_gates(tmp_path):

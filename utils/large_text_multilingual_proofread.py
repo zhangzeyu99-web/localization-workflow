@@ -33,12 +33,12 @@ from utils.large_text_multilingual_executor import (
 from utils.large_text_multilingual_runner import load_manifest
 from utils.language_config import SUPPORTED_TRANSLATION_LANGUAGES
 from utils.localization_quality_policy import (
-    purpose_fields, requires_name_semantic_check, requires_narrative_review, source_context, split_purpose,
+    is_spoken_turn, purpose_fields, requires_name_semantic_check, requires_narrative_review, source_context, split_purpose,
 )
 from utils.semantic_constraints import gameplay_facts, validate_gameplay
 from utils.quality_harness_terms import is_fixed_glossary_seed
 from utils.relay_wire_integrity import wire_markers_changed
-from utils.localization_tradeoffs import copy_role, validate_review_length
+from utils.localization_tradeoffs import change_kind, copy_role, validate_new_expansion, validate_review_length
 from utils.structured_text_template import (
     ParsedTemplate,
     ReviewSlot,
@@ -80,30 +80,65 @@ class ProofreadSummary:
     elapsed_seconds: float
 
 
+_LEGACY_SCENE = re.compile(r"^dialogue:\s*spoken game line in scene ([\w.-]+),\s", re.I)
+
+
+def _turn_agrees(context, direction, other):
+    supplied = context.get(direction)
+    text = supplied.get("text") if isinstance(supplied, dict) else None
+    return not text or text == (other.get("translation_source") or other["cn"])
+
+
 def _attach_dialogue_evidence(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    # 只使用显式场景边界；既有译文是待审证据，不是人物配置真值。
-    groups: dict[tuple[str, str, str], list[int]] = {}
-    contexts: dict[int, dict] = {}
+    # Group only declared scenes; the legacy format already carries longer source-side context.
+    groups = {}
+    contexts = {}
+    spoken = set()
     for index, row in enumerate(rows):
-        context, _ = purpose_fields(row)
-        if not context.get("scene") or not requires_narrative_review(row) or should_use_template(row):
+        context, kind = purpose_fields(row)
+        legacy = _LEGACY_SCENE.match(kind)
+        scene = context.get("scene") or (legacy and legacy[1])
+        if not scene or not requires_narrative_review(row) or should_use_template(row):
             continue
         contexts[index] = context
-        key = (str(row.get("source_file") or ""), str(row.get("sheet") or ""), str(context["scene"]))
+        if is_spoken_turn(row) and (not legacy or legacy[1] == scene):
+            spoken.add(index)
+        key = (str(row.get("source_file") or ""), str(row.get("sheet") or ""), str(scene), not context.get("scene"))
         groups.setdefault(key, []).append(index)
     result = [dict(row) for row in rows]
-    for indices in groups.values():
+    for (file, sheet, scene, legacy), indices in groups.items():
         indices.sort(key=lambda index: (int(rows[index].get("row") or index), index))
+        positions = Counter(rows[i].get("row") for i in indices)
+        neighbors = {}
+        for left, right in zip(indices, indices[1:]):
+            a, b = rows[left].get("row"), rows[right].get("row")
+            if (file and sheet and left in spoken and right in spoken and type(a) is int and type(b) is int
+                    and b == a + 1 and positions[a] == positions[b] == 1
+                    and _turn_agrees(contexts[left], "next_turn", rows[right])
+                    and _turn_agrees(contexts[right], "previous_turn", rows[left])):
+                neighbors.setdefault(left, {})["after"] = right
+                neighbors.setdefault(right, {})["before"] = left
         for position, index in enumerate(indices):
-            selected = indices if len(indices) <= 48 else indices[max(0, position - 8):position + 9]
+            adjacent = neighbors.get(index, {})
+            if legacy:
+                selected = sorted([index, *adjacent.values()], key=lambda i: rows[i].get("row") or 0)
+            else:
+                selected = indices if len(indices) <= 48 else indices[max(0, position - 8):position + 9]
             context = contexts[index]
+            turns = []
+            for item in selected:
+                turn = {field: rows[item].get(field) for field in (
+                    "key", "id", "row", "cn", "translation_source", "reference_en", "translations"
+                )}
+                if item in spoken:
+                    turn["speaker"] = contexts[item].get("speaker") or "unknown"
+                turns.append(turn)
             result[index]["dialogue_evidence"] = {
-                "scene": context["scene"], "complete_scene": len(selected) == len(indices),
+                **({"adjacent": {side: selected.index(i) for side, i in adjacent.items()}} if adjacent else {}),
+                "scene": scene, "complete_scene": len(selected) == len(indices),
                 "speaker": context.get("speaker", "unknown"),
                 "addressee": context.get("addressee", "unknown"),
-                "turns": [{field: rows[item].get(field) for field in (
-                    "key", "id", "row", "cn", "translation_source", "reference_en", "translations"
-                )} for item in selected],
+                "turns": turns,
             }
     return result
 
@@ -143,6 +178,22 @@ def _language_evidence(evidence: object, lang: str) -> dict:
     ]}
 
 
+def _target_neighbors(evidence: dict, lang: str) -> dict:
+    """Only contiguous, unambiguous spoken turns in the selected language, never source labels."""
+    speaker = evidence.get("speaker") or "unknown"
+    window = {}
+    for side, position in evidence.get("adjacent", {}).items():
+        turn = evidence["turns"][position]
+        text = (turn.get("translations") or {}).get(lang)
+        if not isinstance(text, str) or not text.strip():
+            continue
+        relation = "unknown"
+        if "unknown" not in (speaker, turn["speaker"]):
+            relation = "same" if turn["speaker"] == speaker else "other"
+        window[side] = {"text": text, "speaker": relation}
+    return window
+
+
 def _language_context(value: Any, lang: str, *, english_reference: bool = False) -> Any:
     def project(node: Any) -> Any:
         if isinstance(node, list):
@@ -150,6 +201,8 @@ def _language_context(value: Any, lang: str, *, english_reference: bool = False)
         if isinstance(node, dict):
             result = {}
             for field, item in node.items():
+                if field == 'editorial_hint' and (not isinstance(item, dict) or lang not in item.get('translations', {})):
+                    continue
                 if (field == 'translations' and isinstance(item, dict)
                         and all(str(key).lower() in SUPPORTED_TRANSLATION_LANGUAGES for key in item)):
                     wanted = {lang, 'EN'} if english_reference else {lang}
@@ -216,6 +269,7 @@ def _is_high_risk_review_row(row: dict[str, object]) -> bool:
         or len(row.get("protected_tokens") or []) >= 3
         or len(row.get("term_hits") or []) >= 3
         or explicit
+        or purpose_fields(row)[0].get("editorial_hint")
         or row.get("narrative_review_required")
         or (row.get("source_mode") != "en" and gameplay_facts(source))
         or row.get('name_semantic_check_required')
@@ -549,6 +603,16 @@ def _validate_audit(
                         not isinstance(reading.get(field), str) or not reading[field].strip()
                         for field in ("meaning", "predicate_object", "tone"))):
                 raise ValueError("narrative evidence must be bound to the selected final text")
+            if fix.get("target_neighbors"):
+                if (reading.get("review_key") != fix["review_key"] or reading.get("lang") != fix["lang"]
+                        or reading.get("target_neighbors") != fix["target_neighbors"]
+                        or not isinstance(reading.get("reader_effect"), str) or not reading["reader_effect"].strip()):
+                    raise ValueError("dialogue effect must be read with the selected language's adjacent turns")
+                verdict = row.get("narrative_check")
+                if (not isinstance(verdict, dict) or verdict.get("target_text") != selected
+                        or verdict.get("interaction_preserved") is not True
+                        or not isinstance(verdict.get("interaction_reason"), str) or not verdict["interaction_reason"].strip()):
+                    raise ValueError("dialogue interaction unresolved: verify the selected text in context")
         if fix.get('name_semantic_check_required'):
             if not _preserves_protected_tokens(str(fix.get('cn') or ''), selected, fix.get('protected_tokens')):
                 raise ValueError('name final must preserve protected tokens; cannot restore an unaudited target')
@@ -573,6 +637,7 @@ def _validate_audit(
             "final": final,
             "reason": str(row.get("reason") or ""),
             **({"semantic_check": check} if isinstance(check, dict) else {}),
+            **({"narrative_check": row["narrative_check"]} if fix.get("target_neighbors") else {}),
             **({"independent_target_reading": row["independent_target_reading"]}
                if isinstance(row.get("independent_target_reading"), dict) else {}),
             **({"rejected_model_decision": row["rejected_model_decision"]}
@@ -641,7 +706,9 @@ def _retry_validated_cells(
                     feedback[key] = f'{phase} coverage mismatch: expected exactly one result for {key}, got {counts[key]}'
                     continue
                 try:
-                    accepted[key] = validate(row, by_cell[key])
+                    normalized = validate(row, by_cell[key])
+                    validate_new_expansion(row, normalized, phase)
+                    accepted[key] = normalized
                 except ValueError as exc:
                     feedback[key] = str(exc)
             if accepted:
@@ -691,7 +758,7 @@ def _requires_independent_audit(
         return True, "glossary_exact"
     if str(fix.get("source_mode") or "cn") != "cn":
         return True, "multi_source"
-    if fix.get("risk_flags"):
+    if fix.get("risk_flags") or purpose_fields(fix)[0].get("editorial_hint"):
         return True, "risk_flags"
     if fix.get("term_hits"):
         return True, "term_hits"
@@ -943,6 +1010,10 @@ def run_deep_proofread(
                 if (signature, fix['lang']) in whole_contexts:
                     fix['context'] = {'segment_context': fix['context'], **whole_contexts[(signature, fix['lang'])]}
                 fix['term_hits'] = _language_context(fix.get('term_hits') or [], fix['lang'], english_reference=True)
+                if fix.get('narrative_review_required'):
+                    neighbors = _target_neighbors(fix['dialogue_evidence'], fix['lang'])
+                    if neighbors:
+                        fix['target_neighbors'] = neighbors
                 lang_fixes.append(fix)
 
             lang_decisions: list[dict[str, object]] = []
@@ -1265,10 +1336,12 @@ def run_deep_proofread(
         changed_rows = 0
         changed_cells = 0
         changed_by_lang: Counter[str] = Counter()
+        copy_decisions: dict[str, Counter] = {}
         output_rows: list[dict[str, Any]] = []
         issues: list[dict[str, Any]] = []
         for row, signature in zip(rows, signatures, strict=True):
             translations = dict(row.get("translations") or {})
+            role = copy_role(row)
             row_changed = False
             for lang in target_langs:
                 before = str(translations.get(lang) or "")
@@ -1295,6 +1368,7 @@ def run_deep_proofread(
                         continue
                     decision = audit[(signature, lang)]
                     if decision["decision"] == "REVERT":
+                        copy_decisions.setdefault(role, Counter())["unchanged"] += 1
                         continue
                     final_text = decision["final"] or suggestion["suggested"]
                     reasons.append(suggestion["reason"])
@@ -1305,11 +1379,15 @@ def run_deep_proofread(
                 if signature in structured_signatures or not retained:
                     validate_review_length(row, lang, before, final_text)
                     validate_gameplay(row, lang, final_text)
+                kind = change_kind(before, final_text)
+                copy_decisions.setdefault(role, Counter())[kind] += 1
                 if final_text != before:
                     issues.append(
                         {
                             "key": row.get("key"),
                             "lang": lang,
+                            "copy_role": role,
+                            "change_kind": kind,
                             "before": before,
                             "after": final_text,
                             "reason": "; ".join(dict.fromkeys(reasons)),
@@ -1344,6 +1422,8 @@ def run_deep_proofread(
             "audit_jsonl": str(audit_path),
             "summary_json": str(summary_path),
             "audit_policy": audit_policy,
+            "copy_decisions_by_role": copy_decisions,
+            "dialogue_effect_cells": sum(bool(row.get("target_neighbors")) for row in api_audit_fixes),
             "audited_cells": len(api_audit_fixes),
             "controller_decided_cells": len(audit),
             "audit_api_cells": len(api_audit_fixes),

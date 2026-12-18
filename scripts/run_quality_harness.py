@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from utils.quality_harness import load_fixture, merge_results, run_fixture, scan_workbook
+from utils.quality_harness import load_fixture, merge_results, run_fixture, scan_workbook, score_review_predictions
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -28,12 +28,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--punctuation-mode", choices=["ascii", "typographic"], help="Project client punctuation policy; default ASCII for English only")
     parser.add_argument("--json", action="store_true", help="Print machine-readable JSON")
     parser.add_argument("--max-issues", type=int, default=30, help="Text output issue sample limit")
+    parser.add_argument("--review-predictions", help="Offline JSON replies for one fixture: name, status, suggested")
     args = parser.parse_args(argv)
 
+    if args.review_predictions and (len(args.fixtures) != 1 or args.workbook):
+        parser.error("--review-predictions requires a single fixture and no workbooks")
     results = []
     for fixture_path in args.fixtures:
         fixture = load_fixture(fixture_path)
-        results.append(run_fixture(fixture, lang=args.lang))
+        if args.review_predictions:
+            results.append(score_review_predictions(fixture, load_fixture(args.review_predictions)))
+        else:
+            results.append(run_fixture(fixture, lang=args.lang))
 
     for workbook_path in args.workbook:
         results.append(scan_workbook(workbook_path, lang=args.lang, term_base=args.term_base, history=args.history, punctuation_mode=args.punctuation_mode))
@@ -54,6 +60,8 @@ def _print_text_summary(result, max_issues: int) -> None:
     print(f"passed: {result.passed}")
     print(f"fixture_cases: {result.total_cases}")
     print(f"workbook_rows: {result.rows_scanned}")
+    if result.review_metrics:
+        print("review_metrics:", dict(result.review_metrics))
     print("issue_counts:")
     if result.issue_counts:
         for issue_type, count in result.issue_counts.most_common():

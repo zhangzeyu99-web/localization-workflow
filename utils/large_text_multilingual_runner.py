@@ -492,6 +492,10 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--source-mode", choices=["cn", "cn+en", "en"], default="cn")
     run.add_argument("--style-hint-file", type=Path, help="UTF-8 project meaning, terminology and style guidance")
     run.add_argument("--out", type=Path)
+    pack.add_argument("--task-mode", choices=["translate", "review"], default="translate")
+    for entry in (run, pack):
+        entry.add_argument("--lqa-evidence", type=Path, help="Confirmed local LQA feedback JSON, never a writeback grant")
+        entry.add_argument("--lqa-scope", help="Exact project@build@locale of the observed UI")
 
     args = parser.parse_args(argv)
     if args.command == "prepare-pack":
@@ -506,7 +510,10 @@ def main(argv: list[str] | None = None) -> int:
             target_langs=parse_langs(args.target_langs),
             work_dir=args.work_dir,
             source_mode=args.source_mode,
+            task_mode=args.task_mode,
             style_hint=load_style_hint(args.style_hint_file),
+            lqa_evidence=args.lqa_evidence,
+            lqa_scope=args.lqa_scope,
         )
         payload = asdict(result)
         write_or_print({key: str(value) if isinstance(value, Path) else value for key, value in payload.items()}, args.out)
@@ -643,6 +650,8 @@ def main(argv: list[str] | None = None) -> int:
             audit_policy=args.audit_policy,
             retranslate_marked=args.retranslate_marked,
             style_hint_file=args.style_hint_file,
+            lqa_evidence=args.lqa_evidence,
+            lqa_scope=args.lqa_scope,
         )
         payload = asdict(result)
         write_or_print({key: str(value) if isinstance(value, Path) else value for key, value in payload.items()}, args.out)

@@ -115,7 +115,8 @@ def run_pipeline(*, task_dir: Path, api_concurrency: int = 4, retry_failed: bool
             config['style_hint_file'] = style_hint_path
         serializable = json.loads(json.dumps(config, default=str))
         snapshot = []
-        for path in [*kwargs.get('inputs', []), kwargs.get('term_base'), kwargs.get('glossary_receipt')]:
+        for path in [*kwargs.get('inputs', []), kwargs.get('term_base'), kwargs.get('glossary_receipt'),
+                     kwargs.get('lqa_evidence')]:
             if path is not None:
                 stat = Path(path).stat()
                 snapshot.append({'path': str(Path(path).resolve()), 'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns})
@@ -129,7 +130,7 @@ def run_pipeline(*, task_dir: Path, api_concurrency: int = 4, retry_failed: bool
                 raise ValueError('source/terminology changed; use a new task directory, existing checkpoints preserved')
             for field, default in [('task_mode', 'translate'), ('source_mode', 'cn'),
                                    ('proofread_mode', 'basic'), ('audit_policy', 'all'),
-                                   ('retranslate_marked', False), ('target_langs', [])]:
+                                   ('retranslate_marked', False), ('target_langs', []), ('lqa_scope', None)]:
                 if previous['arguments'].get(field, default) != serializable.get(field, default):
                     raise ValueError(f'task binding changed: {field}; use a new task directory')
         atomic_json(saved_config, {'arguments': serializable, 'source_snapshot': snapshot, 'style_hint': style_hint})
@@ -163,7 +164,7 @@ def resume_pipeline(manifest_path: Path, *, retry_failed: bool = False,
                     api_concurrency: int | None = None) -> PipelineResult:
     config = json.loads((manifest_path.parent / 'run_config.json').read_text(encoding='utf-8'))['arguments']
     for name in ('task_dir', 'term_base', 'glossary_receipt', 'relay_config', 'review_relay_config',
-                 'audit_relay_config', 'delivery_dir', 'style_hint_file'):
+                 'audit_relay_config', 'delivery_dir', 'style_hint_file', 'lqa_evidence'):
         if config.get(name) is not None:
             config[name] = Path(config[name])
     for name in ('inputs', 'history_dirs'):
@@ -200,6 +201,8 @@ def _run_pipeline(
     runtime: RelayRuntime | None = None,
     reuse_prepared: bool = False,
     style_hint: str = "",
+    lqa_evidence: Path | None = None,
+    lqa_scope: str | None = None,
 ) -> PipelineResult:
     started = time.perf_counter()
     target_langs = [str(lang).upper() for lang in target_langs]
@@ -238,6 +241,8 @@ def _run_pipeline(
             source_mode=source_mode,
             task_mode=task_mode,
             style_hint=style_hint,
+            lqa_evidence=lqa_evidence,
+            lqa_scope=lqa_scope,
             retranslate_marked=retranslate_marked,
         )
     manifest = load_manifest(existing_manifest) if reuse_prepared else build_manifest(

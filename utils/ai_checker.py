@@ -20,7 +20,9 @@ SHORT_TRANSLATION_REVIEW_POLICY = (
     "for literal completeness, stylistic polish, or uniform phrasing. Preserve gameplay-critical "
     "distinctions, required terminology, and protected technical content. Make the smallest necessary "
     "change; justify added words with a concrete misunderstanding or language defect. Judge changes "
-    "and character-count deltas against the supplied short version.\n"
+    "and character-count deltas against the supplied short version. "
+    "When shortening, name the redundancy removed or the concrete reading benefit; fewer characters "
+    "alone are not evidence.\n"
 )
 
 REVIEW_PROTOCOL_VERSION = 3

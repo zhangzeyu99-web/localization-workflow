@@ -113,7 +113,105 @@ def load_fixture(path: str | Path) -> dict:
     return json.loads(Path(path).read_text(encoding='utf-8'))
 
 
+def score_review_predictions(fixture: dict, predictions: list[dict]) -> HarnessResult:
+    """Score offline decisions on labeled pairs. Passing is not a fluency or delivery sign-off."""
+    from utils.large_text_multilingual_gate import pair_integrity_issues
+    from utils.localization_tradeoffs import change_kind, is_compact_copy
+    from utils.semantic_constraints import GAMEPLAY_CHECKS
+    from utils.structured_text_template import JSON_HARD_ISSUES
+
+    cases = fixture.get("review_cases", [])
+    if not cases or len({case["name"] for case in cases}) != len(cases):
+        raise ValueError("review comparison requires unique labeled cases")
+    if not isinstance(predictions, list):
+        raise ValueError("expected a JSON list of review predictions")
+    replies = {}
+    for prediction in predictions:
+        if not isinstance(prediction, dict) or not isinstance(prediction.get("name"), str):
+            raise ValueError("review prediction missing a case name")
+        replies.setdefault(prediction["name"], []).append(prediction)
+    result = HarnessResult(passed=True, total_cases=len(cases))
+    metrics = result.review_metrics
+
+    def fail(name, reason):
+        result.passed = False
+        result.issue_counts[reason] += 1
+        result.failures.append({"id": name, "expected_issues": [], "actual_issues": [reason]})
+
+    for case in cases:
+        name, current = case["name"], case["target"]
+        expected, reference = case["expected_action"], case["reference"]
+        if expected not in {"FIX", "KEEP", "COMPARE", "HOLD"} or not isinstance(reference, str) or not reference.strip():
+            raise ValueError(f"invalid action or reference: {name}")
+        if (expected == "KEEP" and reference != current) or (expected == "FIX" and reference == current):
+            raise ValueError(f"inconsistent review label: {name}")
+        metrics[expected.lower() + "_cases"] += 1
+        compact_control = expected == "KEEP" and is_compact_copy(case)
+        if compact_control:
+            metrics["compact_keep_cases"] += 1
+        rows = replies.pop(name, [])
+        if len(rows) != 1:
+            fail(name, "duplicate" if rows else "missing")
+            continue
+        status = rows[0].get("status")
+        target = rows[0].get("suggested", current)
+        if compact_control and isinstance(target, str) and change_kind(current, target) == "expanded":
+            metrics["compact_keep_expanded"] += 1
+        if expected == "KEEP" and target != current:
+            metrics["changed_good_text"] += 1
+        shortening = False
+        if isinstance(target, str) and target.strip() and target != current:
+            shortening = change_kind(current, target) == "shortened"
+            metrics["attempted_changes"] += 1
+            if case_changes := pair_integrity_issues(case, case["lang"], target):
+                existing = set(pair_integrity_issues(case, case["lang"], current))
+                if shortening and any(issue not in existing and issue[0] in GAMEPLAY_CHECKS for issue in case_changes):
+                    metrics["shortened_with_fact_risk"] += 1
+                if any(issue not in existing and (issue[0] in JSON_HARD_ISSUES
+                        or issue[0].startswith(("protected_token_", "bbcode_", "variable_"))
+                        or issue[0] in {"markup_binding_mismatch", "newline_mismatch", "relay_context_marker_mismatch"})
+                       for issue in case_changes):
+                    metrics["introduced_structure_error"] += 1
+        else:
+            case_changes = []
+        if not isinstance(target, str) or not target.strip():
+            fail(name, "invalid_reply")
+        elif expected == "HOLD":
+            if (status != "HOLD" or target != current or not isinstance(rows[0].get("reason"), str)
+                    or not rows[0]["reason"].strip()):
+                fail(name, "unresolved_template_approved_or_changed")
+        elif status not in ("KEEP", "FIX"):
+            fail(name, "invalid_reply")
+        elif rows[0].get("unresolved_issues"):
+            fail(name, "unresolved")
+        elif status == "KEEP" and target != current:
+            fail(name, "changed_keep")
+        elif expected == "FIX" and (status != "FIX" or target == current):
+            metrics["missed_defect"] += 1
+            fail(name, "missed_defect")
+        elif expected == "KEEP" and status != "KEEP":
+            expanded = change_kind(current, target) == "expanded"
+            fail(name, "lengthened_good_text" if expanded else "unnecessary_fix")
+        elif status == "FIX" and target == current:
+            fail(name, "empty_change")
+        elif case_changes or (target == current and pair_integrity_issues(case, case["lang"], target)):
+            fail(name, "unsafe_fix" if status == "FIX" else "unsafe_keep")
+        elif status == "FIX" and reference is not None and target != reference:
+            # Another valid wording is possible. Do not count it as an error or a verified correction.
+            metrics["requires_human_review"] += 1
+            fail(name, "pending_alternative")
+        else:
+            metrics[expected.lower() + "_" + status.lower()] += 1
+            if status == "FIX" and shortening and target == reference:
+                metrics["verified_shortening"] += 1
+    for name in replies:
+        fail(name, "unknown_case")
+    return result
+
+
 def run_fixture(fixture: dict, lang: str = 'en') -> HarnessResult:
+    if "review_cases" in fixture:
+        raise ValueError("private review cases require --review-predictions; they are not rule fixtures")
     cases = fixture.get('cases', [])
     result = HarnessResult(passed=True, total_cases=len(cases))
     from utils.semantic_constraints import semantic_constraint_issues
@@ -463,6 +561,7 @@ def merge_results(results: list[HarnessResult]) -> HarnessResult:
         merged.total_cases += result.total_cases
         merged.rows_scanned += result.rows_scanned
         merged.issue_counts.update(result.issue_counts)
+        merged.review_metrics.update(result.review_metrics)
         merged.issues.extend(result.issues)
         merged.failures.extend(result.failures)
     return merged
