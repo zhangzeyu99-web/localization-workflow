@@ -203,7 +203,8 @@ def _language_context(value: Any, lang: str, *, english_reference: bool = False)
         if isinstance(node, dict):
             result = {}
             for field, item in node.items():
-                if field == 'editorial_hint' and (not isinstance(item, dict) or lang not in item.get('translations', {})):
+                if field in ('editorial_hint', 'screen_evidence') and (
+                        not isinstance(item, dict) or lang not in item.get('translations', {})):
                     continue
                 if (field == 'translations' and isinstance(item, dict)
                         and all(str(key).lower() in SUPPORTED_TRANSLATION_LANGUAGES for key in item)):
@@ -274,7 +275,7 @@ def _is_high_risk_review_row(row: dict[str, object]) -> bool:
         or len(row.get("protected_tokens") or []) >= 3
         or len(row.get("term_hits") or []) >= 3
         or explicit
-        or purpose_fields(row)[0].get("editorial_hint")
+        or any(purpose_fields(row)[0].get(k) for k in ("editorial_hint", "screen_evidence"))
         or str(row.get("reference_en_status") or "").startswith("conflict:")
         or row.get('name_semantic_check_required')
         or row.get('narrative_review_required')
@@ -812,7 +813,7 @@ def _requires_independent_audit(
         return True, "glossary_exact"
     if str(fix.get("source_mode") or "cn") != "cn":
         return True, "multi_source"
-    if fix.get("risk_flags") or purpose_fields(fix)[0].get("editorial_hint"):
+    if fix.get("risk_flags") or any(purpose_fields(fix)[0].get(k) for k in ("editorial_hint", "screen_evidence")):
         return True, "risk_flags"
     if fix.get("term_hits"):
         return True, "term_hits"

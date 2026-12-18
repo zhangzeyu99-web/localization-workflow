@@ -680,7 +680,7 @@ def _runtime_paths() -> tuple[Path, Path, Path]:
     node = root / "dependencies" / "node" / "bin" / "node.exe"
     modules = root / "dependencies" / "node" / "node_modules"
     marker = root / "plugins" / "openai-primary-runtime" / "plugins" / "spreadsheets" / "skills" / "spreadsheets" / "container_tools" / "mark_artifact_operation_started.mjs"
-    if not node.is_file() or not modules.is_dir() or not marker.is_file():
+    if not node.is_file() or not (modules / "@oai" / "artifact-tool").is_dir():
         raise FileNotFoundError("bundled spreadsheet runtime not found; run load_workspace_dependencies")
     return node, modules, marker
 
@@ -697,6 +697,8 @@ def export_review(manifest_path: Path, accepted_path: Path, output_path: Path, w
     work_dir = Path(work_dir).resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
     node, modules, marker = _runtime_paths()
+    if mark_operation and not marker.is_file():
+        raise FileNotFoundError("explicit operation marking requires mark_artifact_operation_started.mjs")
     local_builder = work_dir / "reference_suggestion_export.mjs"
     shutil.copyfile(builder_path, local_builder)
     module_link = work_dir / "node_modules"

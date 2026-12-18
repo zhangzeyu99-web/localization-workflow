@@ -42,6 +42,90 @@ def test_purpose_specific_context_without_importing_another_scene_or_old_targets
     assert name["series"] == "Basic"
 
 
+def test_context_is_verified_and_scoped_to_one_language_not_a_seed(tmp_path):
+    evidence = tmp_path / "evidence.json"
+    scope = "game@r1@en"
+    obs = dict(sheet="UI", key="a", cn="领取", role="control", screen="Shop", original="Claim reward",
+               approved_reference="Claim", kind="translation", retest="passed", available_width_px=62)
+    payload = dict(schema="lqa-context-v1", workbook="game.xlsx", scope=scope, lang="EN",
+                   review_revision="23", writeback_approved=False, observations=[obs])
+    evidence.write_text(json.dumps(payload), encoding="utf8")
+    source = _write(tmp_path / "game.xlsx", [
+        ["ID", "CN", "EN", "FR", "用途", "界面"], ["a", "领取", None, None, "按钮", "Shop"],
+        ["b", "领取", None, None, "按钮", "Shop"]])
+    def pack(scope=scope):
+        return _pack(tmp_path, source, ("EN", "FR"), lqa_evidence=evidence, lqa_scope=scope)
+    from utils.large_text_multilingual_proofread import _review_item_key
+    baseline, _ = _pack(tmp_path, source, ("EN", "FR"))
+    a, b = pack()
+    assert _review_item_key(a, "FR") == _review_item_key(baseline, "FR")
+    assert _review_item_key(a, "EN") != _review_item_key(baseline, "EN")
+    def audit_route(row):
+        fix = dict(_language_review_row(row, "FR"), status="KEEP", current="Prendre", lang="FR")
+        return _requires_independent_audit(fix, low_risk_sample_rate=0)
+    assert audit_route(a) == audit_route(baseline) == (True, "action_or_negation")
+    assert a["seed_origin"] == "api" and b["seed_origin"] == "api"
+    assert "screen_evidence" not in b["context"]
+    assert "Claim" in str(_language_review_row(a, "EN")["context"])
+    assert "Claim" not in str(_language_review_row(a, "FR")["context"])
+    assert _requires_independent_audit(dict(a, status="KEEP"), low_risk_sample_rate=0)[0]
+    for wrong in ["game@r2@en", "game@r1@fr", "other@r1@en"]:
+        with pytest.raises(ValueError, match="scope"):
+            pack(wrong)
+    payload["observations"] = [dict(obs, lang="FR")]
+    evidence.write_text(json.dumps(payload), encoding="utf8")
+    with pytest.raises(ValueError, match="scope"):
+        pack()
+    for wrong in [dict(cn="旧文"), dict(screen="Other"), dict(role="name")]:
+        payload["observations"] = [{**obs, **wrong}]
+        evidence.write_text(json.dumps(payload), encoding="utf8")
+        with pytest.raises(ValueError, match="changed"):
+            pack()
+
+
+def test_retested_hint_cannot_remove_a_variable_or_reuse_another_locale(tmp_path):
+    path = tmp_path / "ui.xlsx"
+    evidence = tmp_path / "evidence.json"
+    scope = "game@1@pt-PT"
+    obs = dict(sheet="UI", key="a", cn="领取{0}", role="control", screen="Shop",
+               original="Obter {0}", kind="translation", retest="passed")
+    for locale, text, issue in [("pt-BR", "Receber {0}", "changed"), ("pt-PT", "Receber", "integrity"),
+                                ("pt-PT", "Receber {0}", None)]:
+        _write(path, [["ID", "CN", "PT", "用途", "界面", "地区语言"],
+                      ["a", obs["cn"], obs["original"], "按钮", "Shop", locale]])
+        data = dict(schema="lqa-context-v1", workbook=path.name, scope=scope, lang="PT", review_revision=1,
+                    writeback_approved=False, observations=[dict(obs, approved_reference=text)])
+        evidence.write_text(json.dumps(data), encoding="utf8")
+        kwargs = dict(task_mode="review", lqa_scope=scope, lqa_evidence=evidence)
+        if issue:
+            with pytest.raises(ValueError, match=issue):
+                _pack(tmp_path, path, ("PT",), **kwargs)
+        else:
+            row, = _pack(tmp_path, path, ("PT",), **kwargs)
+            assert row["context"]["screen_evidence"]["translations"]["PT"]["retested_text"] == text
+            assert row["translations"]["PT"] == obs["original"]
+
+
+@pytest.mark.parametrize("role", ["rule", "commerce", "story", "notice"])
+def test_screen_can_bind_evidence_without_polluting_other_rows(tmp_path, role):
+    path = _write(tmp_path / "game.xlsx", [
+        ["ID", "CN", "EN", "用途", "界面"], ["a", "领取", None, role, "Shop"],
+        ["b", "领取", None, role, "Shop"]])
+    evidence = tmp_path / "observations.json"
+    scope = "game@r1@en"
+    obs = dict(sheet="UI", key="a", cn="领取", role=role, screen="Shop", original="Claim reward",
+               approved_reference="Claim", kind="translation", retest="passed")
+    payload = dict(schema="lqa-context-v1", workbook="game.xlsx", scope=scope, lang="EN",
+                   review_revision="23", writeback_approved=False, observations=[obs])
+    evidence.write_text(json.dumps(payload), encoding="utf8")
+    bound, other = _pack(tmp_path, path, lqa_evidence=evidence, lqa_scope=scope)
+    assert "screen_evidence" in bound["context"] and "Shop" not in str(other)
+    obs["screen"] = "Other"
+    evidence.write_text(json.dumps(payload), encoding="utf8")
+    with pytest.raises(ValueError, match="changed"):
+        _pack(tmp_path, path, lqa_evidence=evidence, lqa_scope=scope)
+
+
 def test_unscoped_history_does_not_decide_button_or_noun(tmp_path):
     old = tmp_path / "old"
     old.mkdir()

@@ -163,8 +163,10 @@ def apply_feedback(rows: list[dict], path: Path | None, scope: str | None, langu
     if not path or not scope or len(scope.split("@")) != 3:
         raise ValueError("LQA evidence requires project@build@locale")
     data = json.loads(path.read_text(encoding="utf-8-sig"))
-    if not isinstance(data, dict) or not isinstance(data.get("editorial_cases"), list):
-        raise ValueError("Expected an editorial_cases list")
+    fields = ("editorial_cases", "observations")
+    if (not isinstance(data, dict) or not any(field in data for field in fields)
+            or not all(isinstance(data.get(field, []), list) for field in fields)):
+        raise ValueError("Expected editorial_cases or observations lists")
     lang = data.get("lang")
     project, build, locale = scope.split("@")
     language = locale.split("-")[0].upper()
@@ -179,7 +181,45 @@ def apply_feedback(rows: list[dict], path: Path | None, scope: str | None, langu
         if row["source_file"] == data["workbook"] and row.get("id") and row["id"] != "None":
             lookup[(row["sheet"], row["id"])].append(row)
     counts = Counter()
-    if data.get("observations"):
-        raise ValueError("This review input supports editorial_cases only; keep video observations separate")
+    for obs in data.get("observations", []):
+        if not isinstance(obs, dict) or any(field in obs for field in
+                                            ("scope", "workbook", "lang", "locale", "review_revision")):
+            raise ValueError("LQA observation cannot override the workbook or language scope")
+        matches = lookup.get((obs["sheet"], obs["key"]), [])
+        if not matches:
+            counts["out_of_scope"] += 1
+            continue
+        if len(matches) != 1:
+            raise ValueError("Ambiguous LQA binding; specify a unique field")
+        row, = matches
+        context = row["context"]
+        role = copy_role(row)
+        if (row.get("_missing_business_id") or row["cn"] != obs["cn"] or row.get("retranslate_marked") or role == "general"
+                or role != obs["role"] or not isinstance(context, dict) or not obs.get("screen")
+                or row.get("_binding_locale", context.get("locale", locale)) != locale
+                or (row.get("source_mode") in {"en", "cn+en"} and obs.get("reference_en") != row.get("reference_en"))
+                or context.get("screen", row.get("_binding_screen")) != obs["screen"]
+                or (row["translations"].get(lang) and row["translations"][lang] not in
+                    (obs["original"], obs.get("approved_reference")))):
+            raise ValueError("LQA screen, current target, purpose or source changed; reconfirm the affected record")
+        state, kind = obs["retest"], obs["kind"]
+        if state not in ("pending", "failed", "passed") or kind not in ("translation", "layout", "assembly"):
+            raise ValueError("Invalid LQA evidence class")
+        counts[kind + "_" + state] += 1
+        if kind != "translation" or state != "passed":
+            continue
+        text = obs.get("approved_reference")
+        width = obs.get("available_width_px")
+        if not isinstance(text, str) or not text.strip() or (width is not None and (type(width) is not int or width <= 0)):
+            raise ValueError("Missing verified text or invalid measured width")
+        from utils.large_text_multilingual_gate import pair_integrity_issues
+        if pair_integrity_issues(row, lang, text):
+            raise ValueError("LQA retested text fails integrity checks for the current source")
+        reference = {"locale": locale, "retested_text": text, "available_width_px": width}
+        existing = context.setdefault("screen_evidence", {"translations": {}})["translations"]
+        if existing.setdefault(lang, reference) != reference:
+            raise ValueError("Conflicting retested wording or display widths")
+        if row["seed_origin"] == "history":
+            row["seed_origin"] = "api"
     _apply_editorial_cases(data.get("editorial_cases", []), lookup, lang, locale, counts)
     return dict(counts)

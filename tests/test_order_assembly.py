@@ -1,5 +1,6 @@
 import json
 import os
+from datetime import datetime, timedelta, timezone
 
 from openpyxl import Workbook, load_workbook
 import pytest
@@ -13,6 +14,7 @@ from utils.review_ui_budget import review_payload
 from utils.quality_harness_rules import _check_person_name_terms
 from utils.quality_harness_terms import _detect_columns, name_category_from_note
 from utils.relay_usage import journal_usage
+from utils.workflow_measurement import _checked_assembly
 
 
 def test_review_and_audit_wire_budget_without_network(tmp_path, monkeypatch):
@@ -169,6 +171,21 @@ def test_stage_order_is_local_and_keeps_existing_targets(tmp_path, monkeypatch):
     assert load_workbook(source).active["D2"].value is None
     with pytest.raises(ValueError, match="new directory"):
         assembly.stage_order(*args)
+    books, langs = {source.name}, ["EN", "IDN"]
+    edits.update(output=source.name, expected=list(load_workbook(stage["candidate"]).active.values))
+    (dest / "matrix.json").write_text(json.dumps(edits), encoding="utf8")
+    cache = dest / "assembled.jsonl"
+    publication = dict(status="accepted", hard_blockers_after_adjudication=0, new_cells=3,
+                       preserved_existing_en=1, gate=dict(delivery_dir=str(dest / "candidate")),
+                       bind=dict(cache_jsonl=str(cache)))
+    native = {k: v for batch, ls in batches.values() for k, v in assembly.cell_matrix(batch, ls, books).items()}
+    final = assembly.cell_matrix(assembly.gate.read_jsonl(cache), langs, books)
+    when = datetime.now(timezone.utc)
+    assert _checked_assembly(dest, publication, when, books, langs, native, final)["post_translation_edits"] == 1
+    with pytest.raises(ValueError, match="published value"):
+        _checked_assembly(dest, publication, when - timedelta(days=1), books, langs, native, final)
+    with pytest.raises(ValueError, match="published value"):
+        _checked_assembly(dest, dict(publication, preserved_existing_en=2), when, books, langs, native, final)
 
 
 def test_input_changing_during_excel_readback_does_not_expose_candidate(tmp_path, monkeypatch):
@@ -253,6 +270,8 @@ def test_stage_from_real_disjoint_runs_and_refuse_drift(tmp_path):
         run = run_pipeline(inputs=[src], target_langs=[lang], term_base=None, history_dirs=[],
                            task_dir=root, relay_config=None, proofread_mode="basic", translation_client=Offline())
         manifests.append(run.manifest)
+    with pytest.raises(ValueError, match="missing or stale native Excel"):
+        assembly.native_cache(manifests[0], require_receipt=True)
     dest = tmp_path / "_work" / "joined"
     report = assembly.stage_order(original, manifests, ["EN", "IDN"], dest, None)
     assert report["normal_open"] and report["checked_target_cells"] == 4 and report["excel_cells"] == 15

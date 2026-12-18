@@ -1,4 +1,4 @@
-"""Measure actual Microsoft Excel row-height risk without modifying the workbook."""
+"""Read-only Microsoft Excel acceptance and layout probes."""
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -108,33 +108,13 @@ def check_excel_layout(path: Path) -> dict:
     path = path.resolve(strict=True)
     if path.suffix.lower() != '.xlsx' or not path.is_file():
         raise ValueError('layout probe requires a local .xlsx workbook')
-    import pythoncom
-    from win32com.client import DispatchEx
-
     original = _height_profiles(path)
     with TemporaryDirectory() as directory:
         fitted = Path(directory) / 'fitted.xlsx'
-        pythoncom.CoInitialize()
-        app = book = None
-        try:
-            app = DispatchEx('Excel.Application')
-            app.Visible = False
-            app.DisplayAlerts = False
-            app.AutomationSecurity = 3
-            book = app.Workbooks.Open(str(path), UpdateLinks=0, ReadOnly=True, AddToMru=False, CorruptLoad=0)
+        with _normal_excel() as app, _open_readonly(app, path) as book:
             for sheet in book.Worksheets:
                 sheet.UsedRange.Rows.AutoFit()
             book.SaveCopyAs(str(fitted))
-        finally:
-            try:
-                if book is not None:
-                    book.Close(False)
-            finally:
-                try:
-                    if app is not None:
-                        app.Quit()
-                finally:
-                    pythoncom.CoUninitialize()
         measured = _height_profiles(fitted)
     if original.keys() != measured.keys():
         raise ValueError('Excel layout probe changed the sheet set')

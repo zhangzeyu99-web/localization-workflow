@@ -33,57 +33,28 @@ def cell_matrix(rows: list, languages: list, books: set[str]) -> dict:
     return matrix
 
 
-def _version(path: Path) -> dict:
-    stat = path.stat()
-    return {"path": str(path.resolve()), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
-
-
-def native_cache(path: Path) -> tuple[list, list]:
-    """Use a fresh receipt, or check older native runs in Excel without touching their outputs."""
-    from utils.large_text_multilingual_runner import read_json, workflow_status
+def native_cache(path: Path, *, require_receipt: bool = False) -> tuple[list, list]:
+    """Validate the exact run; older runs without a receipt require live Excel readback."""
+    from utils.large_text_multilingual_runner import _excel_binding, excel_receipt_status
     from utils.xlsx_layout_probe import verify_excel_values
 
     path = path.resolve(strict=True)
-    root = path.parent
-    manifest = read_json(path)
-    config = root / "run_config.json"
-    run = read_json(config)
-    snapshots = run["source_snapshot"]
-    languages = manifest["inputs"]["target_languages"]
-    gate_result = read_json(root / "readback_gate.json")
-    if (Path(manifest["work_dir"]).resolve() != root or not workflow_status(manifest)["delivery"]["complete"]
-            or len(run["arguments"]["inputs"]) != 1 or not snapshots
-            or not gate_result.get("readback_verified") or gate_result.get("hard_blockers") != 0):
+    recorded = (path.parent / "native_excel_acceptance.json").exists()
+    if require_receipt and not recorded:
+        raise ValueError(f"missing or stale native Excel receipt: {path}")
+    sources, files, cache, languages, bound, versions = _excel_binding(path)
+    if not require_receipt and len(sources) != 1:
         raise ValueError(f"expected one completed, verified native workbook: {path}")
-    source = Path(snapshots[0]["path"])
-    artifacts = manifest["artifacts"]
-    cache = Path(artifacts.get("final_cache") or artifacts["initial_cache"]).resolve(strict=True)
-    directory = Path(manifest["delivery_dir"]).resolve(strict=True)
-    bound = gate_result["cache_readback"]
-    if (not cache.is_relative_to(root) or Path(bound["cache_jsonl"]).resolve() != cache
-            or not bound.get("cache_matches_delivery") or bound.get("hard_blockers") != 0
-            or languages != bound["target_languages"] or not languages or len(set(languages)) != len(languages)):
-        raise ValueError("unbound native cache")
-    files = [directory / source.name, directory / "QA摘要.xlsx"]
-    paths = [path, config, cache, *files, *(Path(s["path"]) for s in snapshots)]
-    versions = [_version(p) for p in paths]
-    if versions[-len(snapshots):] != snapshots:
-        raise ValueError("native source snapshot changed")
-    receipt = root / "native_excel_acceptance.json"
-    if receipt.exists():
-        record = read_json(receipt)
-        if (record.get("readback_verified") is not True or record.get("inputs") != versions
-                or record.get("cache_readback") != bound):
+    if recorded:
+        if not excel_receipt_status(path)["readback_verified"]:
             raise ValueError(f"stale native Excel receipt: {path}")
     else:
-        # Older native runners have no receipt command. Require the same live checks.
-        check = xlsx.verify_translation_cache(directory, cache, languages, inputs=[source])
-        if check["hard_blockers"] or not check["checked_target_cells"]:
+        check = xlsx.verify_translation_cache(files[0].parent, cache, languages, inputs=sources)
+        if check["hard_blockers"] or check["checked_target_cells"] != bound["checked_rows"] * len(languages):
             raise ValueError("native readback mismatch")
         verify_excel_values(files)
     rows = gate.read_jsonl(cache)
-    if (not rows or len(rows) != bound["checked_rows"] or len(rows) * len(languages) != gate_result["checked_target_cells"]
-            or [_version(p) for p in paths] != versions):
+    if not rows or len(rows) != bound["checked_rows"] or _excel_binding(path)[-1] != versions:
         raise ValueError("incomplete or changed native evidence")
     return rows, languages
 
@@ -180,7 +151,7 @@ def assemble_rows(source: Path, languages: list[str], native: dict, edits: dict)
 def stage_order(source: Path, manifests: list[Path], languages: list[str], work_dir: Path,
                 term_base: Path, edits_path: Path | None = None) -> dict:
     from utils.large_text_multilingual_pack import _load_terms, _term_hits, _write_jsonl
-    from utils.large_text_multilingual_runner import write_json
+    from utils.large_text_multilingual_runner import _file_version, write_json
     from utils.xlsx_layout_probe import verify_excel_values
 
     work_dir = work_dir.resolve()
@@ -193,7 +164,7 @@ def stage_order(source: Path, manifests: list[Path], languages: list[str], work_
             or (edits_path and not edits_path.resolve().is_relative_to(project_work.parent))):
         raise ValueError("source, native runs and reviewed edits must belong to the same project")
     inputs = [p for p in (source, term_base, edits_path) if p is not None]
-    before = [_version(p) for p in inputs]
+    before = [_file_version(p) for p in inputs]
     edits = json.loads(edits_path.read_text(encoding="utf-8-sig")) if edits_path else {}
     if edits_path and (not isinstance(edits, dict) or not isinstance(edits.get("changes"), list)):
         raise ValueError("expected a reviewed changes list")
@@ -230,7 +201,7 @@ def stage_order(source: Path, manifests: list[Path], languages: list[str], work_
         rows, counts = assemble_rows(bound, languages, native, edits)
         for row in rows:
             ctx = contexts.get((row["sheet"], row["id"], row["cn"]), {})
-            row.update(context=ctx, term_hits=_term_hits(row["cn"], terms))
+            row.update(context=ctx, term_hits=_term_hits(row["cn"], terms, context=ctx))
         cache = stage / "assembled.jsonl"
         _write_jsonl(cache, rows)
         lint = gate.cache_lint(cache, target_langs=languages, term_base=term_base)
@@ -239,7 +210,7 @@ def stage_order(source: Path, manifests: list[Path], languages: list[str], work_
         out = stage / "candidate"
         written = xlsx.write_translation_workbooks(inputs=[bound], cache_jsonl=cache, target_langs=languages,
                                                    output_dir=out, fill_blanks_only=True)
-        checks = gate.readback_gate(out, target_langs=languages)
+        checks = gate.readback_gate(out, target_langs=languages, scope_cache=cache)
         bind = xlsx.verify_translation_cache(out, cache, languages, inputs=[bound])
         if (written.written_cells != counts["new_cells"] or checks["hard_blockers"]
                 or not bind["cache_matches_delivery"] or bind["hard_blockers"]
@@ -252,7 +223,7 @@ def stage_order(source: Path, manifests: list[Path], languages: list[str], work_
         result = {"state": "candidate", **counts, "checked_target_cells": bind["checked_target_cells"],
                   "checked_protected_cells": bind["checked_protected_cells"], "normal_open": normal["normal_open"],
                   "excel_cells": normal["cells"], "candidate": str(work_dir / "candidate" / name)}
-        if [_version(p) for p in inputs] != before:
+        if [_file_version(p) for p in inputs] != before:
             raise ValueError("assembly inputs changed during readback")
         write_json(stage / "assembly.json", result)
         stage.rename(work_dir)

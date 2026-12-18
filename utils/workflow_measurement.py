@@ -229,11 +229,8 @@ def _order_run(path: Path, accepted: datetime, books: set[str], final: dict) -> 
         raise ValueError(f"missing or stale native Excel receipt: {path}")
     result = measure_run(manifest)
     scope, relay = result["scope"], result["relay"]
-    from utils.large_text_multilingual_runner import excel_receipt_status
-    if not excel_receipt_status(path)["readback_verified"]:
-        raise ValueError(f"missing or stale native Excel receipt: {path}")
+    rows, languages = native_cache(path, require_receipt=True)
     receipt = _read(root / "native_excel_acceptance.json")
-    rows, languages = native_cache(path)
     if (result["cell_count_basis"] != "exact_cells" or not relay["journal_complete"]
             or relay["matches_recorded_totals"] is not True
             or languages != scope["target_languages"]

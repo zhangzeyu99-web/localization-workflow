@@ -236,6 +236,34 @@ class XlsxTranslationWritebackTests(unittest.TestCase):
             finally:
                 saved.close()
 
+    def test_readback_detects_extra_sheet_edits_and_formula_even_if_translation_matches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            original, cache = root / "src.xlsx", root / "cache.jsonl"
+            book = Workbook()
+            book.active.append(["索引ID", "CN", "EN", "备注"])
+            book.active.append(["001", "奥", None, "=1+1"])
+            book.active.append(["002", None, "Excluded"])
+            book.create_sheet("附页").append(["留存"])
+            book.save(original)
+            book.close()
+            write_jsonl(cache, [{"source_file": original.name, "sheet": "Sheet", "row": 2,
+                                 "id": "001", "cn": "奥", "translations": {"EN": "Ult"}}])
+            out = root / "out"
+            write_translation_workbooks(inputs=[original], cache_jsonl=cache, target_langs=["EN"], output_dir=out)
+            report = verify_translation_cache(out, cache, ["EN"], inputs=[original])
+            self.assertEqual(report["hard_blockers"], 0)
+            self.assertEqual(report["checked_target_cells"], 1)
+            book = load_workbook(out / original.name)
+            book.active["D2"] = "=2"
+            book.active["C3"] = "Changed"
+            book["附页"]["A1"] = "漂移"
+            book.save(out / original.name)
+            book.close()
+            report = verify_translation_cache(out, cache, ["EN"], inputs=[original])
+            self.assertEqual({i["key"] for i in report["issues"]},
+                             {"src.xlsx:Sheet!D2", "src.xlsx:Sheet!C3", "src.xlsx:附页!A1"})
+
     def test_writeback_rejects_source_text_drift(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

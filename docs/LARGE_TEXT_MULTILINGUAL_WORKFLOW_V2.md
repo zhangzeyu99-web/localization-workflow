@@ -1,39 +1,47 @@
 # 大文本多语言工作流 V2
 
-## 短控件与表头
+## 审校、计量与实物验收
 
+- 先识别文本类型；没有时可从主表已有的 `用途/文案用途/usage/copy_role` 读取已知用途，不能据此触发重译。单一周期计数可按源文识别，未知用途不猜屏幕尺寸。中转翻译、首校、独立二审在传输副本中按需附带 `copy_role` 和对应要求，目标语盲读不加源文提示。
 - 兼容已知类型后接半角或全角冒号、竖线的场景说明；例如 `dialogue: scene 8` 在请求中拆成 `text_type` 与 `type_detail`，原始绑定保留。正文对白、旁白走叙事校对；简介、章节标题、提到对白的按钮不据场景词误分。显式场景以同文件同页为界。
 - 紧凑 UI 和明确的界面标题在初译前按语种传 `ui_length`，有稿时再量可见字符；首校 KEEP、二审 ACCEPT、REVERT、REVISE 均核最终选文。保留软提示和既有豁免，模板分槽还原整格再验。短译不随意改长，不能靠截字或插换行过关。章节标题、剧情、玩法说明不套按钮预算。
 - 计数、限购、玩法、付费非必要时少写几个词。中文主源命中明确句式才附 `gameplay_facts`；区分限购周期错误与缺失、参与与获胜、必得与概率、单选与全得、兑换方向、失去机会与扣除物品。“新卡”不足以证明“未拥有”时列 `semantic_card_eligibility_unverified`，核实或保留限定，不自动替换。未覆盖的语言、复杂条件及多义缩写仍需逐句审校，规则没命中不代表合格。
 - 场景说明不触发重译；类型中明确的“不重译”优先。对白二审的盲读依据须对应最终选文。额外命中的对白可能增加审校量。
+- 首校建议和二审最终选择分别与当前译文比。角标、控件、计数、紧凑界面标题或名称变长，新增回执的 reason 用 `meaning:`、`grammar:`、`term:` 或 `format:` 开头并说明所修缺陷，例如 `meaning: restored the season reset period`。纯风格扩写不采纳；即使 ACCEPT 了较长的建议也须说明必要性。校验未通过只反馈对应格；不因理由格式更新重跑已验缓存。前缀不是语义正确的证明。独立二审写入断点前按当前源模式复核语义约束。
+- `deep_proofread/proofread_apply_summary.json` 的 `copy_decisions_by_role` 按实际汇总单元统计 unchanged、shortened、expanded、revised（等长改动），`protected_reverts` 单列结构保护退回。可见文本长度不是像素宽度；不能将此汇总当作物理行覆盖、真实屏幕验收或二审调用量。
+- 明确用途可区分同名不同义的精确术语；未分清的冲突语种按 `term_scope_ambiguous` 阻断，不套历史译文。一个语种缺值不丢掉其它语种的有效证据。
+- 普通全量审校按已完成批次接续独立二审，共享并发和预算；结构化文本保留完整语境，分层抽检仍按完整分组决策。ACCEPT 可省略 final，若回传必须逐字相等；REVERT 取原译，改字用 REVISE。旧缓存逐格复核，异常格不沿用。
+- `status` 的 relay 顶层是本轮；`task_stage_totals` 按本任务请求日志累计。request_seconds 为各次请求耗时之和，slot_wait_seconds 为已记录的请求槽等待之和（旧日志未记录等待）；并发重叠不等于墙钟耗时。usage 仅统计返回值，usage_unknown_or_pending 含无回执、失败或未结束请求，均不折算实际账单。
+- 原生流程完成后执行 `verify-excel --manifest <路径>`，比对源、非目标、缓存和目标，用 Microsoft Excel 普通只读模式核对成品和 QA 的值及公式。在任务目录写 native_excel_acceptance.json。status 按路径、大小及修改时间检查版本，stale 或 not_verified 须重验；正式交付另需实际排版、项目门禁和对最终文件的确认。
+- 离线审校对比：`py -3 -X utf8 scripts/run_quality_harness.py fixtures/quality_regression.json --review-predictions replies.json`。仅给待评模型看 product_contract_cases 的 name、cn、lang、target 等输入，不含 expected。回执为 JSON 数组，每条含 name、status（KEEP 或 FIX），FIX 补 suggested。单列漏判、改长好译、其它误改、仍触发门禁、覆盖异常。通过不等于已证明自然度、费用或实际速度。
 
-- V2 首校和二审传输副本的 `ui_length` 包含各目标语可见字符数、预算、软硬策略及二审建议长度。仅对紧凑文案启用，排除片段和叙事；不传给盲读。候选改写超过硬限时反馈本格，不擅自截断。可见字符预算不代表客户端实测宽度。
-- 完整术语目标译名命中后，正式 QA 才排除其内部的人名冲突。独立提及仍需核对。普通词沿用首次匹配规则。
-- 表头在大小写归一前区分业务 ID 和印尼语 `id`。双大写 ID 核实连续序号和右侧业务键，旧东南亚表另查 TH/VI 和内容特征。重复语种列或业务键歧义需核实，不得按物理列猜写。
+### 分批补空与交付复核
 
-## 编辑取舍：精简、对白与已确认案例
+- `workbook_headers` 在大小写归一前区分业务 ID 与语种区的印尼语 `id`。双大写 ID 需查证左侧连续序号、右侧独立技术键；旧东南亚表另按 TH/VI 及译文特征判断。证据冲突或目标列重复时停在本地，不能用列序猜写。表头映射不改原表。
+- 首校、二审的紧凑文案随传输副本附 `ui_length`，按语种区分可见字符预算、现长、二审建议长度及软硬策略。改变译文时硬超限反馈对应格，软提示不阻断；不把片段当整格，独立盲读不带源文预算。正式校验只在完整术语的目标译名确实命中时排除其内部人名，另一次独立提及仍校验。
+- 原生批次通过 `verify-excel` 后，同一中文源单页、各批互不重叠且只补空时，用现有 runner 的 `stage-order --input <原件> --manifest <批次一> --manifest <批次二> --target-langs EN,IDN --term-base <术语> --work-dir <_work内新目录> [--edits <定稿改动.json>]`。不调用中转；按页名、业务 ID、中文及语言回到原行。定稿 JSON 的 `changes` 为对象数组，逐格包含 `id,cn,lang,before,after,reason`；可选 `output` 仅为 xlsx 文件名。旧五列数组须同时有完整 `expected` 矩阵。已落地改动不再覆盖；无效回执、改前值不符、漏格或写入非空格均停止。
+- 无原生回执的旧批次仅在 `stage-order` 中现场读回。已出回执却过期、缺文件或配置不一致时须先复核，不能退回无回执路径。`measure --publication` 只读已有证据，缺回执或明确未放行时拒绝计为整单完成。
+- 仅生成 `candidate` 和工作证据。缓存检查、目标/非目标校验及 Excel 普通模式读回不代替正式质量检查、人工裁决、排版、QA 和最终文件验收。混合主源、多工作表或同格多版本仍走原项目交付路径。质量回归集按默认语言运行，非英语成品另用 `--workbook` 和 `--lang` 扫描，避免把英语回归题当作其他语种。
+- 计量忽略空的 `reset_exhausted`，空发送记录仍报异常。原生与成品有差异时，仅对可验证的单表验收记录按旧有 `source_binding`、`matrix.json`、保留英语数及实物读回重建；保护格与已落地修改不算额外翻译请求。统计不授予交付权限。
 
-- 限内也检查重复主语、套话和确知的同屏重复。保留合适短译、玩法条件及原有语气；单纯减少字符不算改进。按实际成品核查，`copy_decisions_by_role` 分用途记录保留、改短、改长及等长修改，不是评分。
+### 上下文、术语和结构复核
+
+- 对白只补相同明确场景中紧邻的上下句，结合说话人与对象；按钮看界面和功能，名称还看系列。列名冲突、公式和无关列不作为提示。已有译文与主源有冲突时，先核对这一行的实际字段用途；相邻显示名不可替代配置字段。
+- 可选 `--lqa-evidence <本地回执> --lqa-scope 项目@版本@地区语言`。使用视频审计导出的 `lqa-context-v1`，只让同版、同页、同业务键、同屏幕、同用途且原译未变的翻译问题复测通过稿成为提示。无关记录、布局和组装问题不作为改译依据。绑定歧义或内容改变须重核。复测稿必须通过当前源文的技术与语义检查，英文主源或双源绑定 `reference_en`；不得用观察项覆盖语种、版本或工作簿。视频证据不授权回写。
 - 同场对白只取能可靠定位的相邻话轮，盲读只看目标语和说话人关系，不给原文答案。邻句是参考稿。带 `target_neighbors` 的二审需结合盲读说明回应、铺垫、语气等是否保留（`interaction_preserved` 和 `interaction_reason`），选回原稿也核对。无可靠相邻话轮不强配；不新增全量审校轮次。复查 `proofread_apply_summary.json` 的 `dialogue_effect_cells` 时，区分连读数量与实际修订数。
 - 仅同一工作簿、页、场景内，物理行连续且唯一的明确对白可带入相邻译文。兼容已知 `dialogue: spoken game line in scene <id>, ...` 头，不从场景描述猜用途或补说话人。判断基于当前草稿，相邻行后来有实改时核对最终对话。
+- 评估术语变更：`py -3 -X utf8 scripts/run_large_text_multilingual_runner.py term-impact --manifest <任务清单> --term-base <候选术语表>`。按原行语境、目标语言比对概念、分类、允许变体和强制性，输出受影响的原表位置及变更前后命中。结果只供复核，不代表已授权替换或统一异义词。
+- 成对检查及正式质量检查会拦截可明确识别的英越语装备“阶级、品质、件数”三个匿名 `%s` 将件数前置，以及颜色标签内外紧邻重复的同一比例。分段任务要检查组装后的整格；相同数值属于不同属性或源文已有重复时不按此规则认定。不能依靠此检查识别任意词序和公式差异。导入前另核对每个变量所指、运算符、数值作用方向、引号和缩进。
 
-### 可选：复用已确认的研发改稿依据
+#### 可选：复用已确认的研发改稿依据
 
-只在已有稿校对需要时给 `run --task-mode review` 或 `prepare-pack --task-mode review` 增加 `--lqa-evidence <本地 JSON> --lqa-scope <项目@版本@地区语言>`。无证据时不传，不增加填表要求。使用 `lqa-context-v1`（`schema`），`scope` 必须和参数相同，指定 `lang`、`workbook` 文件名、`review_revision`，`writeback_approved: false`、`observations: []`。只接收 `editorial_cases` 数组，不导入视频观察或扩展写回权限。不同输入工作簿不能重名。
+`run --task-mode review` 与 `prepare-pack --task-mode review` 沿用上述 `lqa-context-v1` 本地回执，限定 `scope`、`lang`、`workbook`、`review_revision`，`writeback_approved: false`。没有视频观察时 `observations` 为空数组。可选的 `editorial_cases` 不需要填入业务表。
 
-- 每例只在 `confirmed` 和 `reusable` 均为真时绑定。指定改前稿 `before`、用途 `text_type`、同屏 `screen` 或对白同场 `scene`；`origin`（已确认稿）与 `apply_to`（另一待校稿）分别按 `sheet/key/row/cn/target` 核对当前两行。仅同册同页、同类用途的现译，定位冲突或值已变则重新核实。
+- 每例只在 `confirmed` 和 `reusable` 均为真时绑定。指定改前稿 `before`、用途 `text_type`、同屏 `screen` 或对白同场 `scene`；`origin`（已确认稿）与 `apply_to`（另一待校稿）分别按 `sheet/key/row/cn/target` 核对当前两行。仅同册同页、同类用途的现译，定位冲突或值已变则重新核实。输入工作簿名应唯一；英文主源和双源还要在两端各绑定当前 `reference_en`。
 - `kind` 与 `lesson` 对应为 `layout / omit_repeated_label`、`function / preserve_conditions`、`style / keep_spoken_effect`。只给指定语种传原则和反例，不传改稿答案，不改词表，不产生写回权限。源文变化、可疑改短及未经确认的案例只统计。查看 `prepare_stats.json` 中 `lqa_reference_counts` 的 `editorial_bound` 和 `editorial_not_applied`。
 
 - `text_type` 使用拆分后的小写类型头；英文主源和双源还要在两边分别提供当前 `reference_en`。绑定示例见 [范围验证](../tests/test_localization_context.py)。地区葡语必须明确区分 `pt-PT`、`pt-BR`。
 - 离线比较：`scripts/run_quality_harness.py <标注.json> --review-predictions <答复.json> --json`，用唯一名称对齐 `review_cases` 与答复列表，见 [用例](../tests/test_editorial_p1.py)。替代译法未获确认时待复核，不按字符降幅验收。详见 [短译取舍](readability-abbreviation-gate.md)。
-
-## 分批只补空
-
-原生批次完成后，使用 `scripts/run_large_text_multilingual_runner.py stage-order --input <原表> --manifest <批次一> --manifest <批次二> --target-langs EN,IDN --term-base <术语表> --work-dir <项目_work内新目录> [--edits <定稿.json>]`。只接受同项目、中文主源、同名单页、业务 ID 唯一、各批目标互不重叠的任务。已存在的非空译文原样保护，不处理改译任务。
-
-- 定稿 JSON 以 `changes` 数组逐格列出 `id, cn, lang, before, after, reason`；可选 `output` 只填 xlsx 文件名。旧五列改动数组必须随附完整 `expected` 矩阵。已落地的改动不重复计入后校。
-- 核查批次版本、缓存和 Excel 回执；旧批次缺回执时实际普通模式读回。过期回执、未决审校、缺格、校订前值漂移、合并中输入变化均停止。通过缓存、成品目标及非目标、Excel 值和公式核验后只生成工作候选。仍须实际排版、项目门禁、正式 QA 和交付验收。
-- 用 `measure --manifest <路径>` 只读核对本批中转日志。空 `reset_exhausted` 不新增请求；空发送、缺回执或无效记录不得认定为完整用量。返回的 token 仅为实收统计，不推算实扣。
 
 ## 稳定 API 执行补充
 
@@ -48,6 +56,10 @@ V2 默认一审及二审批量上限 50。多语可并行时，已完成一审�
 ## 效率与未完成回报
 
 按 `RELAY_EFFICIENCY_AND_REPORTING.md` 读取分阶段验收量估计剩余时间，首轮未完成和约定检查点均报告原因与下一步；不可控等待单列。初译后缓存预检用于提前发现可读性/UI/系列问题，最终预检硬阻断未清零不得导出。XLSX 采用按行分组精确写回；全部正式质量和 Excel 验收门禁保留。
+
+## 母语校对稿与既有语言包
+
+已有译文回收按 `NATIVE_REVIEW_BASELINE_WORKFLOW.md` 导入并裁决，不为适配空目标列的新译入口而清空完整语言包。复用本模块的 manifest、缓存 QA、精确写回和成品读回；局部接受范围显式传 `readback-gate --scope-cache <accepted_cache.jsonl>`，范围外原值/原样式另做全量保留验证。越南语共用质量策略适用于初译及两级审校，项目名称和缩写仍以实际词典为准。
 
 ## 适用范围
 
@@ -132,8 +144,8 @@ flowchart LR
 - 同一任务目录只允许一个主进程；`task.lock` 覆盖准备、翻译、校对、导出，旧 `proofread.lock` 继续保护单独深校入口，防止共享 checkpoint 重复调用。
 - 翻译、深校建议和二次审计允许受控并发；XLSX 只在最终缓存 hard blocker 为 0 后写一次。
 - 深校建议不能直接修改 workbook。API reviewer 输出建议，独立 API auditor 二审后由主控校验并进入最终缓存；不启动或回退 Codex subagent。
-- 已有建议短译的精简校对按 `readability-abbreviation-gate.md` 执行：当前译文绑定建议短译，reviewer 只修误导或确实不通顺，auditor 回退无必要补词；修改量与字符变化对建议短译计算。合理省略不按逐词漏译处理，数字/机制/技术门禁不降低。
-- 审校策略版本升级至 `review-v7-existing-short-baseline` / `audit-v10-existing-short-baseline`，显式续跑时隔离旧标准的 review/audit 结论；历史 checkpoint 保留，不自动重跑已完成任务，初译缓存不受此策略版本调整影响。
+- 既有译文按 `readability-abbreviation-gate.md` 审校。指定建议短译时绑定建议列，否则以当前译文为基线。保留界面中可理解的短写和合理省略，用最短自然写法修正实际误导或语病；auditor 回退无必要的补词。关键数字、机制、术语和技术门禁继续执行。
+- 审校策略版本使用 `review-v8-contextual-ui-brevity` / `audit-v11-contextual-ui-brevity`，显式续跑时隔离旧策略的 review/audit 结论。历史 checkpoint 保留，不自动重跑已完成任务，初译缓存不受此策略版本调整影响。
 - 结构化长文本的 reviewer 和 auditor 同样只审纯文本槽；审计通过后由主控回填到当前目标结构。已经通过 QA 的原行/语言保持不变，不能因少量失败项推翻重跑。
 - `sampled` 模式审全部高风险唯一文本，并按稳定签名抽取 10% 低风险唯一文本；`full` 模式审全部唯一文本。
 - 过程 JSONL、checkpoint、manifest、日志和复盘指标都留在 `_work`；交付目录只包含成品 workbook 和 `QA摘要.xlsx`。
