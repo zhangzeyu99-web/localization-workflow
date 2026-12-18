@@ -94,6 +94,18 @@ def test_retry_budget_survives_restart_and_explicit_reset(tmp_path):
     assert len(calls) == 3
     restored = runtime(tmp_path, retry_failed=True)
     assert restored.request("model", "translate", payload(), lambda: ({"ok": True}, {})) == {"ok": True}
+    restored.request("model", "audit", payload(), lambda: ({}, {"usage": {"total_tokens": 6}}))
+    restored.note_validation("audit", {"x": "bad value"})
+    again = runtime(tmp_path).progress()
+    assert again["requests"] == 0 and again["usage"] == {}
+    totals = again["task_stage_totals"]
+    assert totals["translate"]["requests"] == 4
+    assert totals["translate"]["failed_requests"] == 3
+    assert totals["translate"]["retries"] == 2
+    assert totals["translate"]["usage_unknown_or_pending"] == 4
+    assert totals["audit"]["usage"] == {"total_tokens": 6}
+    assert totals["audit"]["usage_unknown_or_pending"] == 0
+    assert totals["audit"]["validation_failed_cells"] == 1
     assert "secret" not in (tmp_path / "relay_requests.jsonl").read_text(encoding="utf-8")
 
 

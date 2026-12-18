@@ -96,6 +96,13 @@ def delivery_status(manifest: dict[str, Any], *, now: datetime | None = None) ->
     if not isinstance(budget, (int, float)) or not math.isfinite(budget) or budget < 0:
         raise ValueError('delivery_reserve_seconds must be a finite nonnegative number')
     base = sum(estimates.values())
+    if (manifest.get('review_audit_overlap')
+            and estimates.get('subagent_review') and estimates.get('controller_merge')
+            and all(progress.get(name, {}).get('accepted_cells', 0) > progress.get(name, {}).get('reused_cells', 0)
+                    for name in ('subagent_review', 'controller_merge'))):
+        # Both measured rates use the same wall clock and worker pool.
+        base -= min(estimates['subagent_review'], estimates['controller_merge'])
+        assumptions.append('shared review/audit workers: concurrent ETA uses the slower remaining stage')
     reserve = budget if local_pending else 0
     remaining_range = None if unmeasured else [math.ceil(base * .75 + reserve),
                                               math.ceil(base * 1.75 + reserve * 3)]
@@ -138,6 +145,56 @@ def delivery_status(manifest: dict[str, Any], *, now: datetime | None = None) ->
                         'diagnose blockers; advance independent ready queue items' if blockers else
                         'report conditional ETA and next checkpoint; keep current owner running'),
     }
+
+
+def readback_forecast(manifests: list[dict], tail_seconds: float, *, promised_by: str | None = None,
+                      readback_at: str | None = None, now: datetime | None = None) -> dict:
+    """Bound remaining native work across known runs, then add the shared acceptance tail once."""
+    now = now or datetime.now().astimezone()
+    statuses = [delivery_status(m, now=now) for m in manifests]
+    pending = [s for s in statuses if not s["complete"]]
+    alerts = []
+    estimate = None
+    predicted_tail = [math.ceil(tail_seconds * .75), math.ceil(tail_seconds * 1.75)]
+    if readback_at and (not (recorded := _time(readback_at)) or recorded > now):
+        alerts.append("invalid_readback_time")
+        readback_at = None
+    if readback_at:
+        state = "verified_readback"
+    elif any(s["blockers"] for s in statuses):
+        state = "blocked"
+        alerts.append("blocked")
+    elif any(s["estimated_active_remaining_seconds"] is None for s in pending):
+        state = "calibrating"
+    elif pending:
+        # The same worker pool may serve runs serially or with overlapping stages.
+        ranges = [s["estimated_active_remaining_seconds"] for s in pending]
+        remaining = [max(r[0] for r in ranges), sum(r[1] for r in ranges)]
+        estimate = [now + timedelta(seconds=n + extra) for n, extra in zip(remaining, predicted_tail)]
+        state = "processing"
+    else:
+        # Once the last run ends, polling must not restart the acceptance clock.
+        ends = [next((_time(e.get("at")) for e in reversed(m.get("phase_events", []))
+                      if e.get("event") == "done"), None) for m in manifests]
+        if not ends or not all(ends) or max(ends) > now:
+            raise ValueError("missing or future native completion timestamp")
+        estimate = [max(ends) + timedelta(seconds=n) for n in predicted_tail]
+        state = "awaiting_readback"
+        if now >= estimate[1]:
+            state, estimate = "acceptance_overrun", None
+            alerts.append(state)
+        else:
+            estimate[0] = max(estimate[0], now)
+    promised = _time(promised_by)
+    if promised and not readback_at:
+        if now >= promised:
+            alerts.append("promised_time_reached")
+        elif estimate and estimate[1] > promised:
+            alerts.append("forecast_exceeds_promise")
+    return {"state": state, "scope": "known_native_runs_to_excel_readback",
+            "runs": len(statuses), "pending_runs": len(pending), "observed_tail_seconds": tail_seconds,
+            "estimated_readback_at": [t.isoformat(timespec="seconds") for t in estimate] if estimate else None,
+            "readback_at": readback_at, "report_alerts": alerts}
 
 
 def queue_status(queue: dict) -> dict:

@@ -443,10 +443,8 @@ def _rekey_audit(row: dict[str, Any], review_key: str) -> dict[str, Any]:
     return result
 
 
-def _load_audit_item_checkpoints(checkpoint_dir: Path, fixes: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    expected = {_audit_item_key(fix): fix for fix in fixes}
-    reusable: dict[str, dict[str, Any]] = {}
-    conflicts: set[str] = set()
+def _index_audit_checkpoints(checkpoint_dir: Path) -> dict[str, list[dict]]:
+    indexed: dict[str, list[dict]] = {}
     for checkpoint in sorted(checkpoint_dir.glob('*.jsonl')):
         try:
             records = _read_jsonl(checkpoint)
@@ -454,9 +452,18 @@ def _load_audit_item_checkpoints(checkpoint_dir: Path, fixes: list[dict[str, Any
             continue
         for record in records:
             key = str(record.get('cache_key') or '')
-            fix = expected.get(key)
-            if fix is None:
-                continue
+            if key:
+                indexed.setdefault(key, []).append(record)
+    return indexed
+
+
+def _load_audit_item_checkpoints(checkpoint_dir: Path, fixes: list[dict[str, Any]], *, indexed=None) -> dict[str, dict[str, Any]]:
+    indexed = _index_audit_checkpoints(checkpoint_dir) if indexed is None else indexed
+    reusable: dict[str, dict[str, Any]] = {}
+    conflicts: set[str] = set()
+    for fix in fixes:
+        key = _audit_item_key(fix)
+        for record in indexed.get(key, ()):
             try:
                 normalized = _validate_audit([fix], [_rekey_audit(record, fix['review_key'])])[(fix['review_key'], fix['lang'])]
             except ValueError:
@@ -999,6 +1006,7 @@ def run_deep_proofread(
         ).hexdigest()[:16]
         audit_checkpoint_dir = proof_dir / "audit_batches" / audit_scope
         audit_checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        audit_index = _index_audit_checkpoints(audit_checkpoint_dir)
 
         def plain_leaves(text: str) -> list[str]:
             return [''.join(part.value for part in parts if part.kind == 'text')
@@ -1099,7 +1107,7 @@ def run_deep_proofread(
                 lang_tiers["all_full_audit"] = len(lang_fixes)
 
             lang_cache_keys = {(row['review_key'], row['lang']): _audit_item_key(row) for row in lang_api_fixes}
-            lang_reusable_audits = _load_audit_item_checkpoints(audit_checkpoint_dir, lang_api_fixes)
+            lang_reusable_audits = _load_audit_item_checkpoints(audit_checkpoint_dir, lang_api_fixes, indexed=audit_index)
             lang_audit_jobs: list[tuple[list[dict[str, Any]], Path]] = []
             for batch in _partition_requests(lang_api_fixes, max_rows=batch_size, max_chars=48000, output_languages=1,
                                              stage="audit"):
@@ -1152,7 +1160,10 @@ def run_deep_proofread(
                 lang_sampled_low,
             )
 
-        streaming_pipeline = len(target_langs) > 1 and max(1, workers) > 1 and bool(review_jobs)
+        # Keep whole-cell evidence together. Plain batches already carry complete scene context.
+        stream_batches = not structured_cells and audit_policy != "risk_tiered" and len(review_jobs) > 1
+        streaming_pipeline = (len(target_langs) > 1 or stream_batches) and workers > 1 and bool(review_jobs)
+        manifest["review_audit_overlap"] = streaming_pipeline
         streamed_audit_state: dict[str, Any] = {
             "enabled": False,
             "fixes": [],
@@ -1169,7 +1180,7 @@ def run_deep_proofread(
 
         if streaming_pipeline:
             streamed_audit_state["enabled"] = True
-            streamed_audit_state["merge_started"] = time.perf_counter()
+            streamed_audit_state["merge_started"] = review_started
             pool_workers = max(1, min(MAX_API_CONCURRENCY, workers))
             remaining_by_lang: Counter[str] = Counter(lang for _, lang, _ in review_jobs)
             failed_langs: set[str] = set()
@@ -1178,14 +1189,16 @@ def run_deep_proofread(
             audit_cache_keys_all: dict[tuple[str, str], str] = {}
             queued_reviews = deque(review_jobs)
             queued_audits = deque()
-            launched_audit_langs: set[str] = set()
+            def streamed_progress() -> None:
+                record_progress(manifest, "controller_merge", total=len(review_cache_keys),
+                                accepted=len(streamed_audit_state["decisions"]),
+                                reused=streamed_audit_state["reused_audit_cells"], started=review_started)
 
-            def enqueue_lang_audit(lang: str) -> None:
-                if lang in launched_audit_langs or lang in failed_langs:
+            def enqueue_lang_audit(lang: str, ready_rows: list[dict]) -> None:
+                if not ready_rows or lang in failed_langs:
                     return
-                launched_audit_langs.add(lang)
-                lang_suggestions = [reusable[(str(row["review_key"]), lang)] for row in review_rows]
-                lang_validated = _validate_suggestions(review_rows, lang_suggestions, [lang])
+                lang_suggestions = [reusable[(str(row["review_key"]), lang)] for row in ready_rows]
+                lang_validated = _validate_suggestions(ready_rows, lang_suggestions, [lang])
                 (
                     lang_fixes,
                     _lang_legacy,
@@ -1207,6 +1220,8 @@ def run_deep_proofread(
                 streamed_audit_state["sampled_low_risk_cells"] += lang_sampled_low
                 audit_cache_keys_all.update(lang_cache_keys)
                 queued_audits.extend(lang_audit_jobs)
+                if lang_decisions:
+                    streamed_progress()
 
             def run_streamed_audit(job: tuple[list[dict[str, Any]], Path]) -> list[dict[str, object]]:
                 batch, checkpoint = job
@@ -1220,10 +1235,12 @@ def run_deep_proofread(
                     runtime=getattr(auditor, 'runtime', None),
                 )
 
-            # Languages already 100% reused in review can enter audit immediately.
+            streamed_progress()
             for lang in target_langs:
                 if remaining_by_lang[lang] == 0:
-                    enqueue_lang_audit(lang)
+                    enqueue_lang_audit(lang, review_rows)
+                elif stream_batches and reused_review_cells:
+                    enqueue_lang_audit(lang, [row for row in review_rows if (row["review_key"], lang) in reusable])
 
             pool = ThreadPoolExecutor(max_workers=pool_workers)
             pending_futures: dict[Any, tuple[str, Any]] = {}
@@ -1260,10 +1277,13 @@ def run_deep_proofread(
                                     reusable[(suggestion["review_key"], suggestion["lang"])] = suggestion
                                 remaining_by_lang[lang] -= 1
                                 review_progress()
-                                if remaining_by_lang[lang] == 0 and lang not in failed_langs:
-                                    enqueue_lang_audit(lang)
+                                if stream_batches:
+                                    enqueue_lang_audit(lang, [trusted_rows[item["review_key"]] for item in output])
+                                elif remaining_by_lang[lang] == 0:
+                                    enqueue_lang_audit(lang, review_rows)
                             else:
                                 streamed_audit_state["decisions"].extend(output)
+                                streamed_progress()
                     fill_pool()
             finally:
                 for future in pending_futures:
@@ -1307,6 +1327,7 @@ def run_deep_proofread(
                 "review_reused_cells": len(validated)
                 - sum(len(batch) for batch, _, _ in review_jobs),
                 "streaming_language_pipeline": streamed_audit_state["enabled"],
+                "streaming_review_batches": streamed_audit_state["enabled"] and stream_batches,
             },
         )
     except BaseException as exc:

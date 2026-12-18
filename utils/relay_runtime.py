@@ -122,6 +122,7 @@ class RelayRuntime:
         self.attempts: dict[str, int] = {}
         self.requests = self.retries = self.failed_requests = 0
         self.stage_requests: dict[str, int] = {}
+        self.stage_totals: dict[str, dict] = {}
         self.wire_chars_before = 0
         self.wire_chars_after = 0
         self.validation_failures = 0
@@ -144,17 +145,47 @@ class RelayRuntime:
                     event = json.loads(line)
                 except ValueError:
                     continue  # A process may have stopped during the last append.
-                if event.get("event") == "reset_exhausted":
-                    for key in event["keys"]:
-                        self.attempts[key] = 0
-                elif event.get("event") == "send":
-                    for key in event["keys"]:
-                        self.attempts[key] = self.attempts.get(key, 0) + 1
+                self.replay_event(event)
             if retry_failed:
                 exhausted = [key for key, count in self.attempts.items() if count >= max_attempts]
                 self._append({"event": "reset_exhausted", "keys": exhausted})
                 for key in exhausted:
                     self.attempts[key] = 0
+
+    def replay_event(self, event: dict) -> None:
+        self._account(event)
+        if event.get("event") == "reset_exhausted":
+            for key in event["keys"]:
+                self.attempts[key] = 0
+        elif event.get("event") == "send":
+            for key in event["keys"]:
+                self.attempts[key] = self.attempts.get(key, 0) + 1
+
+    def _account(self, event: dict) -> None:
+        """Replay the same journal events on resume; resetting budgets never erases usage."""
+        kind, stage = event.get("event"), event.get("stage")
+        if not stage or kind not in {"send", "error", "result", "validation"}:
+            return
+        totals = self.stage_totals.setdefault(stage, {
+            "requests": 0, "retries": 0, "failed_requests": 0, "validation_failed_cells": 0,
+            "request_seconds": 0.0, "slot_wait_seconds": 0.0, "usage": {}, "usage_unknown_or_pending": 0,
+        })
+        if kind == "send":
+            totals["requests"] += 1
+            totals["retries"] += int(any(self.attempts.get(key, 0) for key in event["keys"]))
+            totals["usage_unknown_or_pending"] += 1
+            totals["slot_wait_seconds"] = round(totals["slot_wait_seconds"] + event.get("slot_wait", 0), 3)
+        elif kind == "validation":
+            totals["validation_failed_cells"] += event.get("failed_cells", 0)
+        else:
+            totals["request_seconds"] = round(totals["request_seconds"] + (event.get("elapsed") or 0), 3)
+            totals["failed_requests"] += int(kind == "error")
+            usage = event.get("usage")
+            if isinstance(usage, dict) and any(type(v) is int for v in usage.values()):
+                totals["usage_unknown_or_pending"] -= 1
+                for name, value in usage.items():
+                    if type(value) is int:
+                        totals["usage"][name] = totals["usage"].get(name, 0) + value
 
     def _append(self, event: dict) -> None:
         if self.journal:
@@ -162,6 +193,7 @@ class RelayRuntime:
             self.journal.parent.mkdir(parents=True, exist_ok=True)
             with self.journal.open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n")
+        self._account(event)
 
     def keys(self, identity: str, stage: str, payload: dict) -> list[str]:
         keys = []
@@ -203,6 +235,7 @@ class RelayRuntime:
     def request(self, identity: str, stage: str, payload: dict, send):
         keys = self.keys(identity, stage, payload)
         while True:
+            queued = self.clock()
             with self.condition:
                 while True:
                     if self.fatal:
@@ -225,7 +258,8 @@ class RelayRuntime:
                         break
                     self.condition.wait(timeout=min(max(delay, .05), 1.0))
                 previous = max(self.attempts.get(key, 0) for key in keys)
-                self._append({"event": "send", "stage": stage, "keys": keys})
+                self._append({"event": "send", "stage": stage, "keys": keys,
+                              "slot_wait": round(self.clock() - queued, 3)})
                 for key in keys:
                     self.attempts[key] = self.attempts.get(key, 0) + 1
                 self.active += 1
@@ -241,7 +275,8 @@ class RelayRuntime:
                 with self.condition:
                     self.failed_requests += 1
                     self.usage_unknown += 1
-                    self._append({'event': 'error', 'stage': stage, 'category': 'size'})
+                    self._append({'event': 'error', 'stage': stage, 'category': 'size',
+                                  'elapsed': round(self.clock() - started, 3)})
                 raise
             except Exception as exc:
                 error = classify_error(exc)
@@ -302,6 +337,9 @@ class RelayRuntime:
                   "effective_concurrency": self.effective_limit, "active": self.active,
                   "peak_active": self.peak_active, "requests": self.requests,
                   "stage_requests": dict(sorted(self.stage_requests.items())),
+                  "task_stage_totals": {stage: {**data, "usage": dict(data["usage"])}
+                                        for stage, data in sorted(self.stage_totals.items())},
+                  "usage_basis": "reported_usage_not_settlement",
                   "retries": self.retries,
                   "failed_requests": self.failed_requests, "usage": self.usage,
                   "context_compression": {

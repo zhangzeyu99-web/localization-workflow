@@ -266,6 +266,7 @@ def test_streaming_language_pipeline_starts_fast_language_audit_before_slow_lang
         workers=2,
     )
     assert summary.reviewed_cells == 24
+    assert timestamps["audit_start:EN"] < timestamps["review_end:EN"]
     # Fast language EN must begin auditing BEFORE slow language DE finishes reviewing!
     assert timestamps["audit_start:EN"] < timestamps["review_end:DE"]
     assert german_batches_before_en_audit[0] < 6

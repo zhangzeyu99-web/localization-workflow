@@ -133,7 +133,6 @@ def run_pipeline(*, task_dir: Path, api_concurrency: int = 4, retry_failed: bool
                                    ('retranslate_marked', False), ('target_langs', []), ('lqa_scope', None)]:
                 if previous['arguments'].get(field, default) != serializable.get(field, default):
                     raise ValueError(f'task binding changed: {field}; use a new task directory')
-        atomic_json(saved_config, {'arguments': serializable, 'source_snapshot': snapshot, 'style_hint': style_hint})
         try:
             previous_result = work_dir / 'pipeline_result.json'
             previous_manifest = work_dir / 'large_text_multilingual_manifest.json'
@@ -153,6 +152,8 @@ def run_pipeline(*, task_dir: Path, api_concurrency: int = 4, retry_failed: bool
                     for field in ('manifest', 'delivery_dir', 'retro_metrics'):
                         accepted[field] = Path(accepted[field])
                     return PipelineResult(**accepted)
+            # A completed delivery's Excel receipt binds the original config modification time.
+            atomic_json(saved_config, {'arguments': serializable, 'source_snapshot': snapshot, 'style_hint': style_hint})
             result = _run_pipeline(task_dir=task_dir, runtime=runtime, reuse_prepared=reuse_prepared,
                                    style_hint=style_hint, **kwargs)
             atomic_json(work_dir / 'pipeline_result.json', json.loads(json.dumps(asdict(result), default=str)))
@@ -524,7 +525,9 @@ def _run_pipeline(
     manifest["delivery_dir"] = str(delivery_dir)
     manifest.setdefault("artifacts", {})["retro_metrics"] = str(retro_path)
     save_manifest(manifest)
+    from utils.workflow_measurement import measure_run
     retro = {
+        "measurement": measure_run(manifest),
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "source_rows": pack.source_rows,
         "unique_items": pack.unique_items,

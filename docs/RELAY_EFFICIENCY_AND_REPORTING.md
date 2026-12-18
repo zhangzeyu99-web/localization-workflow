@@ -20,6 +20,28 @@ py -3 -X utf8 scripts/run_large_text_multilingual_runner.py record-report `
 py -3 -X utf8 scripts/run_large_text_multilingual_runner.py queue-status --queue <queue.json>
 ```
 
+## 整单读回预警
+
+在同一项目的 `_work` 下，每单各占独立批次目录。对本单任一原生清单执行 `status --manifest <清单> --acceptance-history <前一单的 publication.json>` 可只读预估。实际报告后给同一清单的 `record-report` 带上相同参数，后续 `status` 自动沿用，仍不代发消息。
+
+- 显式选择时用 `measure --publication` 验证历史回执。只取早于本批、语种集合相同、原生格量在一半到两倍以内的同项目实单。本单、跨项目、过期或无读回证据的样本不可用于估时。保存的是已验证时点的时长和范围摘要；查询复核回执版本，不反复打开历史工作簿。样本失效时提示检查证据，保留原生进度。
+- `delivery.order_readback` 只覆盖本单目录中已建清单。未完任务下界取较慢一项，上界按顺序执行合计；在此基础上加一次历史最后原生阶段到正式读回的时长，按 0.75 至 1.75 倍给出条件区间。这是经验预算，不是置信区间。未创建的任务、新增返修和人工等待不在内。缺速度样本或有阻断时不报具体时刻。
+- 全部原生任务完成后，时间锚点固定在最后一个完成事件。预计读回超过承诺即触发 `forecast_exceeds_promise`；验收超出参考区间后提示 `acceptance_overrun`，查明原因再更新预计，不能把时间随轮询往后推。核实本单 `publication.json` 后记录 `verified_readback`，仍须单独核实项目与视觉验收。
+
+## 实单计量
+
+执行 `py -3 -X utf8 scripts/run_large_text_multilingual_runner.py measure --manifest <原任务清单>` 只读原目录，按完整请求日志汇总跨续跑的发送、重复键、等待、失败及已返回用量。并发阶段时长不能相加；`native_wall_seconds_including_interruptions` 包含原生任务暂停，不含正式发布过程。多任务交叉执行时，整单从实际开始算到正式成品读回；验收格按最终业务位置和语种去重，定点复审只增加时间和用量。
+
+单批次正式合并后，执行 `py -3 -X utf8 scripts/run_large_text_multilingual_runner.py measure --publication <批次工作目录>/publication.json`。仅读已有回执和成品，不启动 Excel 或调用模型，不签发验收凭证。
+
+- 要求回执包含最终缓存与原列比对 `bind`、交付检查 `gate`、成品及 QA 普通打开记录 `normal`、带时区的 `accepted_at`。目录仅含一单，缓存和各子任务 `_work/large_text_multilingual` 均在其下。按原生 Excel 回执、完整请求日志和独立记录的阶段合计交叉核对。返回缺失、阶段不符、回执过期或日志范围不一致均拒绝合单；旧格式仍可单独核算原生任务。
+- 实读终稿的工作簿、页、行、ID、源文和译文。单本拆分允许副本改名、复核行压缩，须按页、ID、原文和语种唯一匹配；多本还须同文件名。歧义、缺项或未能在原生交付或同源校对落稿中找到的译文不合计。此口径不支持跨表重构或只凭 ID 猜配。
+- 重复复核格仅记入 `repeat_readback_cells`，不增加每千格分母。请求和用量按各次实际发送累计。总耗时从首任务启动到正式读回；`native_intervals_union_seconds` 合并重叠时段，包含任务内部暂停。`outside_native_intervals_seconds` 包括任务间隔和收尾，不等于纯 Excel 耗时。有阶段缺少等待样本时整单等待留空。
+- 实单评估同时看实际用量、耗时和质量。合单 `relay.usage_by_stage` 按阶段列出总量及输入、输出，回执数与 `stage_requests` 对照。只有总数时不推算分项；分项缺失或不符时，该阶段输入和输出留空。总量缺失或冲突时，`reported_tokens` 仅是已返回总量之和，`usage_complete=false`，不出每千格用量 `tokens_per_1000`。嵌套的缓存及推理分项不得再加一次。
+- 无结算凭证不影响流程评估、独立审查和正常质量验收。实扣留空，不补零，不为取得账单重跑已交付任务。
+
+实扣只能使用可核实的服务商结算证据。可追加 `--settlement <本地回单.json>`，要求 `basis=provider_settlement`、非空 `receipt_id`、三位大写 `currency`、非负 `amount` 和与本轮 `measure` 输出完全相同的 `scope`。需原生完成、实交缓存逐格匹配、日志范围可用；不把范围检查解释为已向服务商验真。无回单、范围不明或仅有账户汇总时实扣留空；禁止按令牌数推断实扣或将一张总账单当成多张分单回单。
+
 ## 避免整队等待
 
 队列使用 `items[].id/state/depends_on/pending_source_ids/blockers`。依赖必须明确记录，不把列表排列顺序自动变成业务依赖。`queue-status` 只提出建议，不启动进程、不修改任务。

@@ -1,11 +1,20 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import unittest
 
 from utils.large_text_multilingual_runner import workflow_status
-from utils.workflow_progress import delivery_status, queue_status, update_progress
+from utils.workflow_progress import delivery_status, queue_status, readback_forecast, update_progress
 
 
 class WorkflowProgressTests(unittest.TestCase):
+    def test_shared_workers_do_not_double_count_same_elapsed_time(self):
+        manifest = self.manifest()
+        manifest['phase_status']['api_translate'] = 'done'
+        for phase in ('subagent_review', 'controller_merge'):
+            update_progress(manifest, phase, total=200, accepted=100, reused=0, seconds=60)
+        self.assertEqual(delivery_status(manifest)['estimated_active_remaining_seconds'][0], 210)
+        manifest['review_audit_overlap'] = True
+        self.assertEqual(delivery_status(manifest)['estimated_active_remaining_seconds'][0], 165)
+
     def manifest(self):
         return {'status': 'api_translate_running',
                 'critical_path': ['api_translate', 'subagent_review', 'controller_merge', 'write_outputs'],
@@ -46,6 +55,38 @@ class WorkflowProgressTests(unittest.TestCase):
         manifest['phase_status']['write_outputs'] = 'done'
         manifest['status'] = 'complete'
         self.assertEqual(delivery_status(manifest)['estimated_active_remaining_seconds'], [0, 0])
+
+    def test_order_eta_counts_shared_acceptance_once_and_does_not_move_on_poll(self):
+        start = datetime(2026, 12, 10, 2, tzinfo=timezone.utc)
+        done = dict(status="complete", phase_events=[dict(event="done", at=start.isoformat())])
+        pending = self.manifest()
+        self.assertEqual(readback_forecast([done, pending], 100, now=start)["state"], "calibrating")
+        for phase in ('api_translate', 'subagent_review', 'controller_merge'):
+            pending["phase_status"][phase] = "done"
+        estimate = readback_forecast([done, pending], 100, now=start,
+                                     promised_by=(start + timedelta(seconds=400)).isoformat())
+        self.assertEqual(estimate["pending_runs"], 1)
+        self.assertEqual(estimate["estimated_readback_at"],
+                         [(start + timedelta(seconds=i)).isoformat() for i in (195, 535)])
+        self.assertEqual(estimate["report_alerts"], ["forecast_exceeds_promise"])
+        pending["blockers"] = ["quota"]
+        blocked = readback_forecast([done, pending], 100, now=start)
+        self.assertIsNone(blocked["estimated_readback_at"])
+        self.assertEqual(blocked["report_alerts"], ["blocked"])
+        for elapsed in (10, 90):
+            late = readback_forecast([done], 100, now=start + timedelta(seconds=elapsed))
+            self.assertEqual(late["estimated_readback_at"][1], (start + timedelta(seconds=175)).isoformat())
+        late = readback_forecast([done], 100, now=start + timedelta(seconds=176), promised_by=start.isoformat())
+        self.assertIsNone(late["estimated_readback_at"])
+        self.assertEqual(late["report_alerts"], ["acceptance_overrun", "promised_time_reached"])
+        future = readback_forecast([done], 100, now=start + timedelta(seconds=180),
+                                   promised_by=start.isoformat(), readback_at=(start + timedelta(days=1)).isoformat())
+        self.assertIsNone(future["readback_at"])
+        self.assertIn("promised_time_reached", future["report_alerts"])
+        received = readback_forecast([done], 100, now=start + timedelta(seconds=180),
+                                     promised_by=start.isoformat(), readback_at=start.isoformat())
+        self.assertEqual(received["report_alerts"], [])
+        self.assertIsNone(received["estimated_readback_at"])
 
     def test_resume_does_not_replace_large_sample_with_small_retry(self):
         manifest = self.manifest()
@@ -108,7 +149,6 @@ class WorkflowProgressTests(unittest.TestCase):
         import json
         from pathlib import Path
         import tempfile
-        from datetime import timedelta
         from utils.large_text_multilingual_runner import main
 
         with tempfile.TemporaryDirectory() as folder:

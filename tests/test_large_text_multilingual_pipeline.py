@@ -196,6 +196,12 @@ class LargeTextMultilingualPipelineTests(unittest.TestCase):
             self.assertEqual(manifest["status"], "complete")
             self.assertTrue(all(value in {"done", "skipped"} for value in manifest["phase_status"].values()))
             self.assertTrue(result.retro_metrics.exists())
+            from utils.large_text_multilingual_pipeline import resume_pipeline
+            from utils.large_text_multilingual_runner import _file_version
+            config = result.manifest.parent / 'run_config.json'
+            original = _file_version(config)
+            self.assertEqual(resume_pipeline(result.manifest).delivery_dir, result.delivery_dir)
+            self.assertEqual(_file_version(config), original)
 
 
 if __name__ == "__main__":

@@ -290,6 +290,121 @@ def workflow_status(manifest: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _report_status(manifest: dict, manifest_path: Path, history: Path | None) -> dict:
+    payload = workflow_status(manifest)
+    reporting = manifest.setdefault("reporting", {})
+    sample = reporting.get("acceptance_sample")
+    if not history and not sample:
+        return payload
+    from utils.workflow_measurement import acceptance_inputs, acceptance_sample
+    from utils.workflow_progress import readback_forecast
+
+    delivery = payload["delivery"]
+    try:
+        if history:
+            sample = acceptance_sample(history)
+        runs, readback_at = acceptance_inputs(manifest_path, sample)
+        forecast = readback_forecast(runs, sample["after_last_native_seconds"],
+                                     promised_by=delivery["promised_by"], readback_at=readback_at)
+    except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
+        if history:
+            raise ValueError(f"cannot use requested acceptance history: {exc}") from exc
+        # A stale optional reference must not hide current progress or suppress a checkpoint.
+        forecast = {"state": "evidence_unavailable", "estimated_readback_at": None,
+                    "report_alerts": ["check_readback_evidence"], "reason": str(exc)}
+    else:
+        reporting["acceptance_sample"] = sample
+    delivery["order_readback"] = forecast
+    if forecast["state"] != "verified_readback":
+        delivery["report_required"] = True
+    if forecast["report_alerts"]:
+        delivery["report_alerts"] = list(dict.fromkeys(delivery["report_alerts"] + forecast["report_alerts"]))
+        delivery["report_now"] = True
+    return payload
+
+
+def _file_version(path: Path) -> dict:
+    stat = path.stat()
+    return {"path": str(path.resolve()), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+
+
+def _excel_binding(manifest_path: Path) -> tuple:
+    """Derive expected files from the run, not from a potentially partial receipt."""
+    manifest_path = manifest_path.resolve(strict=True)
+    root = manifest_path.parent
+    manifest = load_manifest(manifest_path)
+    config_path = root / "run_config.json"
+    config = read_json(config_path)
+    snapshots = config["source_snapshot"]
+    count = len(config["arguments"]["inputs"])
+    languages = manifest["inputs"]["target_languages"]
+    if (Path(manifest["work_dir"]).resolve() != root or not workflow_status(manifest)["delivery"]["complete"]
+            or not count or len(snapshots) < count or not languages or len(set(languages)) != len(languages)):
+        raise ValueError("Excel acceptance requires a completed native pipeline and its source snapshot")
+    sources = [Path(item["path"]) for item in snapshots[:count]]
+    artifacts = manifest["artifacts"]
+    cache = Path(artifacts.get("final_cache") or artifacts["initial_cache"]).resolve(strict=True)
+    directory = Path(manifest["delivery_dir"]).resolve(strict=True)
+    files = [directory / source.name for source in sources] + [directory / "QA摘要.xlsx"]
+    gate = read_json(root / "readback_gate.json")
+    bound = gate["cache_readback"]
+    if (not cache.is_relative_to(root) or Path(bound["cache_jsonl"]).resolve() != cache
+            or gate.get("readback_verified") is not True or gate.get("hard_blockers") != 0
+            or bound.get("cache_matches_delivery") is not True or bound.get("hard_blockers") != 0
+            or bound.get("target_languages") != languages or gate.get("target_languages", languages) != languages
+            or not bound.get("checked_rows") or bound["checked_rows"] * len(languages) != gate["checked_target_cells"]
+            or bound.get("checked_target_cells", gate["checked_target_cells"]) != gate["checked_target_cells"]):
+        raise ValueError("native cache and readback scope mismatch")
+    paths = [manifest_path, config_path, cache, *files, *(Path(item["path"]) for item in snapshots)]
+    versions = [_file_version(p) for p in paths]
+    if versions[-len(snapshots):] != snapshots:
+        raise ValueError("native source snapshot changed")
+    return sources, files, cache, languages, bound, versions
+
+
+def excel_receipt_status(manifest_path: Path) -> dict:
+    path = manifest_path.resolve().parent / "native_excel_acceptance.json"
+    try:
+        receipt = read_json(path)
+        if receipt.get("readback_verified") is not True:
+            return {"state": "not_verified", "readback_verified": False}
+        _, files, _, _, bound, versions = _excel_binding(manifest_path)
+        if (receipt.get("state") == "verified" and receipt.get("engine") == "Microsoft Excel"
+                and receipt["inputs"] == versions and receipt["cache_readback"] == bound
+                and len(receipt["files"]) == len(files)
+                and all(record.get("normal_open") is True and record.get("path") == str(file.resolve())
+                        for record, file in zip(receipt["files"], files))):
+            return {"state": "verified", "readback_verified": True, "receipt": str(path)}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return {"state": "stale", "readback_verified": False}
+
+
+def verify_excel_delivery(manifest_path: Path) -> dict:
+    """Issue an Excel receipt for a specific native run, not a publication authorization."""
+    from utils.xlsx_layout_probe import verify_excel_values
+    from utils.xlsx_translation_writeback import verify_translation_cache
+
+    receipt_path = manifest_path.resolve().parent / "native_excel_acceptance.json"
+    sources, files, cache, languages, bound, inputs = _excel_binding(manifest_path)
+    write_json(receipt_path, {"state": "not_verified", "readback_verified": False})
+    result = verify_translation_cache(files[0].parent, cache, languages, inputs=sources)
+    if result["hard_blockers"] or not result["checked_target_cells"]:
+        raise ValueError(f"source/cache readback failed: {result['issues'][:3]}")
+    # The first readback may use Windows' short path for the same task folder.
+    if {**bound, "cache_jsonl": str(Path(bound["cache_jsonl"]).resolve(strict=True))} != result:
+        raise ValueError("native cache readback scope changed")
+    readback = verify_excel_values(files)
+    if inputs != _excel_binding(manifest_path)[-1]:
+        raise ValueError("delivery changed during Excel verification")
+    receipt = {'state': 'verified', 'engine': 'Microsoft Excel', 'readback_verified': True,
+               'recorded_at': datetime.now().astimezone().isoformat(timespec='seconds'),
+               'inputs': inputs, 'files': readback, 'cache_readback': bound,
+               'formal_visual_acceptance': False, 'publication_authorized': False}
+    write_json(receipt_path, receipt)
+    return receipt
+
+
 def finalize_recovered_manifest(
     manifest_path: Path,
     *,
@@ -415,6 +530,17 @@ def main(argv: list[str] | None = None) -> int:
     status = sub.add_parser("status", help="Print next required workflow phase.")
     status.add_argument("--manifest", required=True, type=Path)
     status.add_argument("--out", type=Path)
+    measure = sub.add_parser("measure", help="Read native or published order evidence without sending requests.")
+    basis = measure.add_mutually_exclusive_group(required=True)
+    basis.add_argument("--manifest", type=Path)
+    basis.add_argument("--publication", type=Path, help="Final Excel receipt in a single order's work directory")
+    measure.add_argument("--settlement", type=Path, help="Matched provider receipt; never infer charges from tokens")
+    impact = sub.add_parser("term-impact", help="Identify only affected rows and languages without retranslation")
+    impact.add_argument("--manifest", required=True, type=Path)
+    impact.add_argument("--term-base", required=True, type=Path)
+    impact.add_argument("--out", type=Path)
+    excel = sub.add_parser("verify-excel", help="Read back native delivery and QA in Microsoft Excel without publishing.")
+    excel.add_argument("--manifest", required=True, type=Path)
 
     queue = sub.add_parser("queue-status", help="List independent ready tasks without launching API work.")
     queue.add_argument("--queue", required=True, type=Path)
@@ -426,13 +552,9 @@ def main(argv: list[str] | None = None) -> int:
     report.add_argument("--next-report-at", required=True)
     report.add_argument("--promised-by", help="Latest completion time actually shared, with timezone.")
     report.add_argument("--out", type=Path)
-
-    impact = sub.add_parser("term-impact", help="Identify only affected rows and languages without retranslation")
-    impact.add_argument("--manifest", required=True, type=Path)
-    impact.add_argument("--term-base", required=True, type=Path)
-    impact.add_argument("--out", type=Path)
-    measure = sub.add_parser("measure", help="Report recorded relay usage without resuming a native run.")
-    measure.add_argument("--manifest", required=True, type=Path)
+    for command in (status, report):
+        command.add_argument("--acceptance-history", type=Path,
+                             help="Prior comparable publication.json in the same project's _work directory")
 
     stage = sub.add_parser("stage-order", help="Join disjoint CN runs into an Excel-verified local candidate only.")
     stage.add_argument("--input", required=True, type=Path)
@@ -559,15 +681,32 @@ def main(argv: list[str] | None = None) -> int:
         else:
             write_or_print(impact)
         return 0
+    if args.command == "measure":
+        from utils.workflow_measurement import measure_publication, measure_run
+        settlement = read_json(args.settlement) if args.settlement else None
+        if args.publication:
+            write_or_print(measure_publication(args.publication, settlement=settlement))
+            return 0
+        manifest = load_manifest(args.manifest)
+        if Path(manifest["work_dir"]).resolve() != args.manifest.resolve().parent:
+            raise ValueError("measurement must use the original task directory")
+        payload = measure_run(manifest, settlement=settlement)
+        payload["excel_acceptance"] = excel_receipt_status(args.manifest)
+        write_or_print(payload)
+        return 0 if payload["relay"]["journal_complete"] else 1
     if args.command == "status":
         manifest = load_manifest(args.manifest)
         reporting_path = args.manifest.with_suffix('.reporting.json')
         manifest.setdefault('reporting', {}).update(read_json(reporting_path))
-        payload = workflow_status(manifest)
+        payload = _report_status(manifest, args.manifest, args.acceptance_history)
+        payload["excel_acceptance"] = excel_receipt_status(args.manifest)
         progress = args.manifest.parent / 'relay_progress.json'
         if progress.exists():
             payload['relay'] = read_json(progress)
         write_or_print(payload, args.out)
+        return 0
+    if args.command == "verify-excel":
+        write_or_print(verify_excel_delivery(args.manifest))
         return 0
     if args.command == "queue-status":
         from utils.workflow_progress import queue_status
@@ -589,18 +728,13 @@ def main(argv: list[str] | None = None) -> int:
             last_reported_at=datetime.now().astimezone().isoformat(timespec='seconds'),
             last_report_reason=args.reason, next_report_at=deadline.isoformat(timespec='seconds'),
         )
-        write_json(reporting_path, reporting)
         manifest.setdefault('reporting', {}).update(reporting)
-        write_or_print(workflow_status(manifest), args.out)
+        payload = _report_status(manifest, args.manifest, args.acceptance_history)
+        if args.acceptance_history:
+            reporting["acceptance_sample"] = manifest["reporting"]["acceptance_sample"]
+        write_json(reporting_path, reporting)
+        write_or_print(payload, args.out)
         return 0
-    if args.command == "measure":
-        from utils.relay_usage import journal_usage
-        root = args.manifest.resolve(strict=True).parent
-        if Path(load_manifest(args.manifest)["work_dir"]).resolve() != root:
-            raise ValueError("journal must belong to the original native run")
-        usage = journal_usage(root / "relay_requests.jsonl")
-        write_or_print({"relay": usage}, None)
-        return 0 if usage["journal_complete"] else 1
     if args.command == "stage-order":
         from utils.order_assembly import stage_order
         result = stage_order(args.input, args.manifest, parse_langs(args.target_langs),
