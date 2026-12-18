@@ -1,4 +1,4 @@
-"""High-confidence, source-bound semantic constraints for Chinese source text.
+"""High-confidence, source-bound constraints, scoped to supported language pairs.
 
 Findings block acceptance and require correction or contextual review. They do
 not claim to establish semantic equivalence for unrestricted natural language.
@@ -14,11 +14,24 @@ ENTITY_WORDS = {
 ROMAN = ('', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X')
 CONDITION_VERBS = {
     'en': {'attack': r'\b(?:attacking|attack|attacks|assaulting|assault)\b', 'defend': r'\b(?:defending|defend|defends|defense|defence)\b'},
-    'es': {'attack': r'\b(?:atacar|ataca|atacan|atacando|ataque)\b', 'defend': r'\b(?:defender|defiende|defienden|defendiendo|defensa|defensiv[oa]s?)\b'},
-    'pt': {'attack': r'\b(?:atacar|ataca|atacam|atacando|ataque)\b', 'defend': r'\b(?:defender|defende|defendem|defendendo|defesa)\b'},
+    'es': {'attack': r'\b(?:atacar|ataca|atacan|atacando|ataques?)\b', 'defend': r'\b(?:defender|defiende|defienden|defendiendo|defensa|defensiv[oa]s?)\b'},
+    'pt': {'attack': r'\b(?:atacar|ataca|atacam|atacando|ataques?)\b', 'defend': r'\b(?:defender|defende|defendem|defendendo|defesa)\b'},
 }
 ENEMY = {'en': r'\b(?:enem(?:y|ies)|opponent|opposing|hostile)\b', 'es': r'\b(?:enemig[oa]s?|oponentes?|rival(?:es)?)\b', 'pt': r'\b(?:inimig[oa]s?|oponentes?|adversári[oa]s?|riva(?:l|is))\b'}
-NEGATION = {'en': r"\b(?:not|no|never|cannot|can't|unable|unavailable|impossible|without|disabled|banned|prohibited|muted)\b|n't\b", 'es': r'\b(?:no|sin|nunca|imposible|inhabilitad[oa]|prohibid[oa]|silenciad[oa])\b', 'pt': r'\b(?:não|nao|sem|nunca|impossível|indisponível|desativad[oa]|proibid[oa]|silenciad[oa])\b'}
+NEGATION = {'en': r"\b(?:not|no|never|cannot|can't|unable|unavailable|impossible|without|disabled|banned|prohibited|forbidden|muted)\b|n't\b", 'es': r'\b(?:no|sin|nunca|imposible|inhabilitad[oa]|prohibid[oa]|bloquead[oa]|silenciad[oa])\b', 'pt': r'\b(?:não|nao|sem|nunca|impossível|indisponível|desativad[oa]|proibid[oa]|proibição|silenciad[oa])\b'}
+RESTRICTION_EQUIVALENTS = {
+    'en': (
+        (r'未通关第[1一]关不能扫荡', r'(?:you )?must clear (?:stage|level) 1 before (?:you can raid|raiding)[.!]?'),
+        (r'不相邻无法前往', r'(?:you )?can only (?:travel|go) to adjacent areas[.!]?'),
+    ),
+    'es': (
+        (r'随机获得(?:一个|1个)宝石[（(](?:无法|不能)获得环宝石[）)]',
+         r'(?:obtén|consigue|recibe) (?:una|1) gema aleatoria\s*\(excepto (?:las )?gemas de anillo\)[.!]?'),
+    ),
+    'pt': (
+        (r'体力不足无法助战', r'(?:vigor|energia) insuficiente para (?:prestar assistência|ajudar)[.!]?'),
+    ),
+}
 
 
 GAMEPLAY_CHECKS = frozenset({
@@ -152,9 +165,20 @@ def _reward_issue(facts: dict, dst: str, lang: str) -> tuple[str, str] | None:
     return None
 
 
+_DAMAGE_REDUCTION_LABEL = {
+    'en': r'(?:player\s+)?(?:(?:damage|dmg)\s+taken\s+reduction|reduced\s+(?:damage|dmg)\s+taken)',
+    'vi': r'giảm\s+(?:sát thương|st)\s+(?:nhận vào|phải chịu|gánh chịu)',
+}
+
+
 def mechanic_issues(src: str, dst: str, lang: str, *, primary_en: str = "") -> list[tuple[str, str]]:
     """Visible text only; complex multi-clause conditions still need independent review."""
     lang = {'vn': 'vi', 'id': 'idn'}.get(lang, lang)
+    reduction = _DAMAGE_REDUCTION_LABEL.get(lang)
+    if (reduction and re.fullmatch(r'(?:玩家)?(?:受到|所受)伤害基础\s*[-－]?\s*百分比投放', src.strip())
+            and not re.fullmatch(_DAMAGE_REDUCTION_LABEL["en"], primary_en.strip(), re.I)
+            and re.fullmatch(reduction, dst.strip(), re.I)):
+        return [('semantic_damage_stat_changed', 'Base damage taken percentage is not damage reduction')]
     periods = _LIMIT_PERIODS.get(lang)
     facts = _visible_facts(src) if not primary_en else {}
     period = facts.get('purchase_period')
@@ -168,6 +192,9 @@ def mechanic_issues(src: str, dst: str, lang: str, *, primary_en: str = "") -> l
             return [('semantic_limit_period_missing', f'Standalone cap lost its qualifier: {period}')]
     elif facts and (issue := _reward_issue(facts, dst, lang)):
         return [issue]
+    if lang == 'de' and re.fullmatch(r'(?:无法|不可|不能|禁止)购买[。！!]?', src.strip()):
+        if re.fullmatch(r'(?:jetzt )?kaufen[.!]?', dst.strip(), re.I):
+            return [('semantic_negation_missing', 'Purchase prohibition became a purchase command')]
     return []
 
 
@@ -182,14 +209,49 @@ def validate_gameplay(row: dict, lang: str, target: str) -> None:
         raise ValueError(f'gameplay facts require correction or review: {issues}')
 
 
+_GEAR_TARGET_SLOTS = {
+    'vi': (r'%s\s*(?:trang bị|món|chiếc)\b', r'\bbậc\s*%s', r'\bphẩm chất\s*%s'),
+    'en': (r'%s\s*(?:items?|pieces?|gear)\b', r'\btier\s*%s', r'\b(?:quality|rarity)\s*%s'),
+}
+_TAGGED_RATE = re.compile(r'<color=[^>]+>\s*([+×-]?\d+(?:[.,]\d+)?%)\s*</color>', re.I)
+
+
+def _misordered_gear_count(src: str, dst: str, lang: str) -> bool:
+    # Identical, unnumbered printf slots consume arguments in order, irrespective of grammar.
+    if (lang not in _GEAR_TARGET_SLOTS or src.count('%s') != 3 or dst.count('%s') != 3
+            or '%%s' in src or '%%s' in dst or '装备' not in src):
+        return False
+    if not re.search(r'%s\s*阶[^%]*%s\s*品质[^%]*%s\s*[件个]', src):
+        return False
+    count, tier, quality = _GEAR_TARGET_SLOTS[lang]
+    return bool(re.search(rf'{count}[^%]*{tier}[^%]*{quality}', dst, re.I))
+
+
 def semantic_constraint_issues(source: str, target: str, lang: str, *, primary_en: str = "") -> list[tuple[str, str]]:
     lang = lang.lower().replace('_', '-').split('-')[0]
     src, dst = visible_text(source), visible_text(target)
-    issues = mechanic_issues(src, dst, lang, primary_en=primary_en)
-    if lang not in CONDITION_VERBS:
-        return issues
     if not dst.strip():
         return []  # Empty targets have their own structural blocker.
+    issues = mechanic_issues(src, dst, lang, primary_en=primary_en)
+    if '%s' in src and _misordered_gear_count(src, dst, lang):
+        issues.append(('semantic_printf_role_swapped', 'Keep unnumbered slots in order: tier, quality, count'))
+    # A translated label can repeat the value already carried by a fixed colour span.
+    if '%' in dst and '<color' in target.lower():
+        for match in _TAGGED_RATE.finditer(target):
+            rate = match[1]
+            if dst.count(rate) <= src.count(rate):
+                continue
+            before = target[:match.start()].rstrip(' \t')
+            after = target[match.end():].lstrip(' \t')
+            if lang == 'en' and before.lower().endswith(' of'):
+                before = before[:-3].rstrip(' \t')
+            left = before.removesuffix(rate)
+            adjacent = before != left and (not left or left[-1] not in '0123456789.,+×-')
+            if adjacent or after.startswith(rate):
+                issues.append(('duplicated_tagged_rate', f'Repeated rate next to a fixed span: {rate}'))
+                break
+    if lang not in CONDITION_VERBS:
+        return issues
     for entity, words in ENTITY_WORDS.items():
         for match in re.finditer(re.escape(entity) + r'\s*(\d+)', src, re.I):
             number = int(match[1])
@@ -199,16 +261,17 @@ def semantic_constraint_issues(source: str, target: str, lang: str, *, primary_e
             if not re.search(rf'\b{label}\s*(?:n[o.º°]*\s*)?{n}(?!\d|[A-Za-z])|(?<!\w){n}(?:st|nd|rd|th|\.?[ªº])?\s+{label}\b', dst, re.I):
                 issues.append(('semantic_entity_number_missing', f'Numbered entity not preserved: {entity}{number}'))
     # Inspect action predicates, not the attack/defence stat names elsewhere.
-    attack_matches = list(re.finditer(r'(?:攻击|进攻)(?!命中)[^，。；\n]{0,20}时', src))
+    attack_matches = list(re.finditer(r'(?:攻击|进攻)(?!命中)[^，。；\n]{0,20}时(?!间)', src))
     attack = any(not re.search(r'(?:受到|被)[^，。；\n]{0,8}$', src[:m.start()]) for m in attack_matches)
     defend = bool(re.search(r'(?:防守|防御)[^，。；\n]{0,20}时', src))
     if attack != defend:
         expected = 'attack' if attack else 'defend'
         # Nominal stat words do not satisfy a condition; require a conditional
         # clause or an explicit action form such as "when attacking" / "al atacar".
-        condition = {'en': r'\b(?:when|while|during|on)\s+(.+)', 'es': r'\b(?:al|cuando|mientras|durante)\s+(.+)', 'pt': r'\b(?:ao|quando|enquanto|durante)\s+(.+)'}[lang]
-        clause = re.search(condition, dst, re.I)
-        body = clause[1] if clause else dst
+        condition = {'en': r'\b(?:when|while|during|on|each|every)\s+(.+)', 'es': r'\b(?:al|cuando|mientras|durante|cada)\s+(.+)', 'pt': r'\b(?:ao|quando|enquanto|durante|cada)\s+(.+)'}[lang]
+        clauses = re.findall(condition, dst, re.I)
+        clauses = [clause for clause in clauses if any(re.search(verb,clause,re.I) for verb in CONDITION_VERBS[lang].values())]
+        body = ' '.join(clauses) if clauses else dst
         if not re.search(CONDITION_VERBS[lang][expected], body, re.I):
             issues.append(('semantic_action_condition_missing', f'Expected {expected} action condition needs review'))
         if attack and re.search(r'(?:攻击|进攻)敌方', src) and not re.search(ENEMY[lang], body, re.I):
@@ -217,7 +280,14 @@ def semantic_constraint_issues(source: str, target: str, lang: str, *, primary_e
     # prove this proposition, so long/multi-clause content stays with deep review.
     equivalent_only = {'en': r'\bonly\s+(?:identical|matching)', 'es': r'\bsolo\b.*\bidéntic', 'pt': r'\b(?:só|somente)\b.*\bidêntic'}
     restriction_equivalent = '不是相同' in src and re.search(equivalent_only[lang], dst, re.I)
+    # Rephrasing a restriction without an explicit negator must preserve both its condition and its action/object.
+    restriction_equivalent = restriction_equivalent or any(
+        re.fullmatch(source_pattern, src.strip()) and re.fullmatch(target_pattern, dst.strip(), re.I)
+        for source_pattern, target_pattern in RESTRICTION_EQUIVALENTS[lang]
+    )
     if len(src) <= 55 and not restriction_equivalent and not re.search(r'[，,；;。\n]', src) and re.search(r'无法|不能|^不可|禁止', src):
-        if not re.search(NEGATION[lang], dst, re.I):
+        also_cannot = (lang == 'es' and re.search(r'也(?:不能|无法|不可)', src)
+                       and re.match(r'^[^.!?;\n]*?\btampoco\s+(?:pued[eo]s?|pueden|podemos|podéis)\b', dst, re.I))
+        if not also_cannot and not re.search(NEGATION[lang], dst, re.I):
             issues.append(('semantic_negation_missing', 'Explicit prohibition/negation needs review'))
     return list(dict.fromkeys(issues))

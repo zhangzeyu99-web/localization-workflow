@@ -26,6 +26,9 @@ from utils.term_checker import is_exact_term_metadata
 
 GLOSSARY_SHEET_NAMES = {'术语表', 'glossary', 'terms', 'term base', 'termbase'}
 TERM_BASE_FILENAME_KEYWORDS = {'术语', 'glossary', 'term', 'termbase'}
+TERM_CATEGORY_HEADERS = {'分类', '类别', '术语分类', '术语类型', '类型', 'category', 'type', 'tag', 'tags'}
+_ARCHIVE_DIRS = {'_archive', '归档'}
+_GLOSSARY_INDEX = 'localization-glossaries.json'
 OUTPUT_DIR_NAME_HINTS = {'output', 'out', 'final', 'result'}
 SUPPORT_SHEET_NAME_KEYWORDS = {
     '裁决',
@@ -419,13 +422,18 @@ def _collect_terms_from_workbook(workbook, add, all_sheets: bool = False, lang: 
     lang = normalize_language_code(lang)
     variant_candidates = variant_header_candidates(lang)
     language_headers = all_language_target_headers()
+    # Empty default tabs do not turn a single glossary into a multi-sheet delivery.
+    has_multiple_sheets = all_sheets and sum(
+        1 for sheet in workbook.worksheets
+        if not (sheet.max_row == sheet.max_column == 1 and sheet['A1'].value in (None, ''))
+    ) > 1
     for ws in workbook.worksheets:
         is_glossary_sheet = _is_glossary_sheet(ws)
         header = workbook_headers(next(ws.iter_rows(min_row=1, max_row=1, values_only=True), ()), sheet=ws)
         cn_idx = _find_header(header, set(SOURCE_HEADERS))
         target_idx = _target_header(header, lang)
         variant_idx = _find_header(header, variant_candidates)
-        category_idx = _find_header(header, {'分类', '类别', 'category', 'type', 'tag', 'tags'})
+        category_idx = _find_header(header, TERM_CATEGORY_HEADERS)
         note_idx = _find_header(header, {'备注', 'note', 'notes'})
         enforce_idx = _find_header(header, {'enforce_case', '大小写', '大小写约束'})
         has_language_header = _has_explicit_language_header(header, language_headers)
@@ -444,7 +452,7 @@ def _collect_terms_from_workbook(workbook, add, all_sheets: bool = False, lang: 
             continue
         elif cn_idx is None or target_idx is None:
             continue
-        elif category_idx is None and note_idx is None and len(workbook.worksheets) > 1:
+        elif category_idx is None and note_idx is None and has_multiple_sheets:
             # Avoid treating a full delivery workbook passed as --term-base as a glossary.
             continue
 
@@ -458,15 +466,38 @@ def _collect_terms_from_workbook(workbook, add, all_sheets: bool = False, lang: 
             category = row[category_idx] if category_idx is not None and category_idx < len(row) else ''
             if category_idx is None and note_idx is not None:
                 category = name_category_from_note(row[note_idx], include_items=True)
-                if not category and not is_glossary_sheet and len(workbook.worksheets) > 1:
+                if not category and not is_glossary_sheet and has_multiple_sheets:
                     continue
             enforce_raw = row[enforce_idx] if enforce_idx is not None and enforce_idx < len(row) else ''
             add(cn, target, category, _split_term_variants(raw_variants), _truthy_cell(enforce_raw))
 
 
+def read_json_term_lookup(path: Path, lang: str) -> dict:
+    """Read approved snapshots by language, without treating metadata as terms."""
+    data = json.loads(path.read_text(encoding='utf-8-sig'))
+    if not isinstance(data, dict):
+        return {}
+    if data.get('schema') == 'term-ledger-v1':
+        raise ValueError('A term ledger is evidence, not a glossary')
+    if data.get('schema') == 'approved-name-snapshot-v1':
+        from utils.approved_name_snapshot import validate_snapshot
+
+        code = normalize_language_code(lang).upper()
+        return {
+            row['source']: {
+                'primary': row['translations'][code],
+                'variants': row.get('accepted_variants', {}).get(code, []),
+                'category': row.get('category', ''),
+                'enforce_case': row.get('enforce_case', False),
+                'exact_match': row.get('exact_match', False),
+            }
+            for row in validate_snapshot(data, [code]) if not is_pending_term(row.get('category'))
+        }
+    return data.get('lookup', data)
+
+
 def _collect_terms_from_json(path: Path, add, lang: str = 'en') -> None:
-    data = json.loads(path.read_text(encoding='utf-8'))
-    lookup = data.get('lookup', data) if isinstance(data, dict) else {}
+    lookup = read_json_term_lookup(path, lang)
     if not isinstance(lookup, dict):
         return
     for cn, value in lookup.items():
@@ -478,7 +509,7 @@ def _collect_terms_from_json(path: Path, add, lang: str = 'en') -> None:
             if values:
                 add(cn, values[0], variants=values[1:])
         elif isinstance(value, dict):
-            target = value.get('primary') or value.get(lang) or value.get('target') or value.get('en') or ''
+            target = value.get('primary') or value.get(lang) or value.get(lang.upper()) or value.get('target') or ''
             raw_variants = value.get('variants', [])
             if isinstance(raw_variants, str):
                 variants = _split_term_variants(raw_variants)
@@ -569,8 +600,15 @@ def _is_person_name_category(category: str) -> bool:
     return text in CHARACTER_NAME_CATEGORIES or any(marker in text for marker in PERSON_NAME_CATEGORY_MARKERS)
 
 
+def is_pending_term(category: object) -> bool:
+    """Only a pending category withholds the term, not a remark about other work."""
+    return str(category or '').strip() == '待确认'
+
+
 def term_enforcement_kind(cn: str, target: str, category: str = '', *, reference_en: str = '') -> str:
     """Share glossary strength without forcing every source subterm into prose."""
+    if is_pending_term(category):
+        return 'skip'
     if _is_soft_term_category(category) or _is_auto_soft_term(cn, target, category):
         return 'soft'
     if _is_person_name_category(category):
@@ -645,11 +683,48 @@ def _resolve_term_base_paths(
     return paths
 
 
+def _registered_term_base(project: Path) -> Path | None:
+    # A collection can pin a sibling project's shared workbook instead of a local copy.
+    index = project.parent / _GLOSSARY_INDEX
+    if not index.is_file():
+        return None
+    entries = json.loads(index.read_text(encoding='utf-8-sig'))
+    if not isinstance(entries, dict):
+        raise ValueError(f'Invalid glossary index: {index}')
+    key = next((name for name in entries if name.casefold() == project.name.casefold()), None)
+    if key is None:
+        return None
+    name = entries[key]
+    parts = name.split('/') if isinstance(name, str) else []
+    if len(parts) != 2 or any(
+        part in {'', '.', '..'} or part.casefold() in _ARCHIVE_DIRS | {'_work'} or '\\' in part or ':' in part
+        for part in parts
+    ):
+        raise ValueError(f'Expected project/workbook in {index} for {project.name}')
+    base = index.parent.resolve()
+    path = base.joinpath(*parts).resolve()
+    if (path.parent.parent != base or path.parent.name.casefold() in _ARCHIVE_DIRS | {'_work'}
+            or path.suffix.lower() != '.xlsx' or not path.is_file()):
+        raise ValueError(f'Missing or invalid registered glossary for {project.name}: {path}')
+    return path
+
+
 def _discover_term_base_paths(workbook_path: Path) -> list[Path]:
-    workbook_path = Path(workbook_path)
+    workbook_path = Path(workbook_path).absolute()
+    if any(part.casefold() in _ARCHIVE_DIRS for part in workbook_path.parent.parts):
+        return []
     search_dirs = [workbook_path.parent]
     if _looks_like_output_dir(workbook_path.parent):
         search_dirs.append(workbook_path.parent.parent)
+
+    # Check a project root or one batch subfolder. Never inherit a current
+    # glossary implicitly for a historical work snapshot.
+    for directory in (workbook_path.parent, workbook_path.parent.parent):
+        if directory.name.casefold() == '_work':
+            break
+        registered = _registered_term_base(directory)
+        if registered is not None:
+            return [] if registered == workbook_path.resolve() else [registered]
 
     discovered: list[Path] = []
     seen: set[str] = set()
@@ -658,6 +733,8 @@ def _discover_term_base_paths(workbook_path: Path) -> list[Path]:
             continue
         for candidate in directory.iterdir():
             if not candidate.is_file() or candidate.name.startswith('~$'):
+                continue
+            if candidate.name.lower() in {'term_ledger.json', _GLOSSARY_INDEX}:
                 continue
             if candidate.resolve() == workbook_path.resolve():
                 continue

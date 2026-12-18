@@ -9,6 +9,8 @@ import pandas as pd
 
 from utils.excel_reader import resolve_language_index
 from utils.language_config import normalize_language_code
+from utils.quantity_guard import visible_text
+from utils.semantic_constraints import mechanic_issues
 
 
 SOURCE_MODES = ("cn", "cn+en", "en")
@@ -28,6 +30,7 @@ class EnglishReferenceStatus:
     usable_rows: int
     empty_rows: int
     chinese_rows: int
+    conflicting_rows: int = 0
 
     @property
     def coverage(self) -> float:
@@ -58,12 +61,18 @@ def _clean_reference(value: Any) -> str:
     return "" if text.lower() == "nan" else text
 
 
-def classify_english_reference(value: Any) -> EnglishReferenceValue:
+def classify_english_reference(value: Any, *, primary_cn: str = "") -> EnglishReferenceValue:
     text = _clean_reference(value)
     if not text:
         return EnglishReferenceValue(text="", status="missing")
     if _CJK_RE.search(text):
         return EnglishReferenceValue(text="", status="chinese_seed")
+    # Only standalone, explicit contradictions invalidate an auxiliary reference.
+    # Never suppress a requested English primary source or rewrite the workbook.
+    if primary_cn:
+        conflicts = mechanic_issues(visible_text(primary_cn), visible_text(text), "en")
+        if conflicts:
+            return EnglishReferenceValue(text="", status="conflict:" + conflicts[0][0])
     return EnglishReferenceValue(text=text, status="usable")
 
 
@@ -92,13 +101,17 @@ def collect_english_references(
     usable_rows = 0
     empty_rows = 0
     chinese_rows = 0
+    conflicting_rows = 0
     indexes = list(row_indexes)
     for index in indexes:
-        reference = classify_english_reference(df.at[index, english_column])
+        primary = _clean_reference(df.at[index, column_map["original_col"]]) if mode == "cn+en" else ""
+        reference = classify_english_reference(df.at[index, english_column], primary_cn=primary)
         if reference.status == "missing":
             empty_rows += 1
         elif reference.status == "chinese_seed":
             chinese_rows += 1
+        elif reference.status.startswith("conflict:"):
+            conflicting_rows += 1
         else:
             usable_rows += 1
         references[index] = reference
@@ -109,6 +122,7 @@ def collect_english_references(
         usable_rows=usable_rows,
         empty_rows=empty_rows,
         chinese_rows=chinese_rows,
+        conflicting_rows=conflicting_rows,
     )
     if mode == "en" and usable_rows != len(indexes):
         raise ValueError(

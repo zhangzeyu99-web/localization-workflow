@@ -2,8 +2,9 @@
 
 Boundary: PRODUCT RUNTIME DEPENDENCY. The FastAPI backend invokes this file as
 a subprocess (see backend/app/workflow/qa.py). Keep the CLI contract stable and
-validate changes with `python -m pytest backend/tests -q` in addition to the
-local workflow tests.
+validate affected behavior locally. Studio synchronization and its affected
+integration checks belong to the Studio owner; do not rerun the full upstream
+suite in the product copy.
 
 Runs all checks on a language Excel file and produces:
   1. result_{lang}.xlsx   — Sheet "完整结果" + Sheet "需确认"
@@ -137,8 +138,8 @@ def run_machine_review(
             f"{english_reference_status.total_rows}"
         )
 
-    types = type_columns(df.columns)
     states: dict[RowId, RowState] = {}
+    types = type_columns(df.columns)
     skipped = 0
     for pair_index, row in pairs.iterrows():
         rid = _coerce_row_id(row['id'])
@@ -146,9 +147,9 @@ def run_machine_review(
             skipped += 1
             continue
         state = RowState(rid, str(row['original']), str(row['translation']))
+        state.text_type = declared_type(df.loc[pair_index].values, types) if types != (None, None) else ''
         reference = english_references.get(pair_index)
         state.source_mode = source_mode
-        state.text_type = declared_type(df.loc[pair_index].values, types) if types != (None, None) else ""
         state.reference_en = reference.text if reference else ''
         state.reference_en_status = reference.status if reference else 'not_requested'
         states[rid] = state

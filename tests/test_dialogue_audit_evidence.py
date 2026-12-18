@@ -4,8 +4,48 @@ from narrative_fixtures import narrative_receipts
 from utils.large_text_multilingual_proofread import _validate_audit, _review_signature
 
 
+def test_accept_is_not_an_edit_channel_including_checkpoint_reuse(tmp_path):
+    from utils.large_text_multilingual_proofread import _load_audit_item_checkpoints, _audit_item_key, _write_jsonl
+    cell = {"review_key": "a", "lang": "IDN"}
+    short = "F Min dan A terkecil kedua"
+    fix = {**cell, "current": short, "suggested": short, "status": "KEEP"}
+    accept = {**cell, "decision": "ACCEPT"}
+    wrong = {**accept, "final": "F Min dan A terkecil segunda"}
+    with pytest.raises(ValueError, match="REVISE"):
+        _validate_audit([fix], [wrong])
+    _write_jsonl(tmp_path / 'old.jsonl', [{**wrong, "cache_key": _audit_item_key(fix)}])
+    assert not _load_audit_item_checkpoints(tmp_path, [fix])
+    assert _validate_audit([fix], [accept])[("a", "IDN")]["final"] == short
+    correction = {**fix, "current": "Old", "status": "FIX"}
+    assert _validate_audit([correction], [accept])[("a", "IDN")]["final"] == short
+    revert = {**cell, "decision": "REVERT", "final": "Ignored"}
+    assert _validate_audit([correction], [revert])[("a", "IDN")]["final"] == "Old"
+
+
+def test_mechanic_contradictions_block_unchanged_keepers_before_checkpoint():
+    import json
+    from pathlib import Path
+    from utils.quality_harness_rules import check_row, DEFAULT_HARD_ISSUES
+    cases = json.loads((Path(__file__).parents[1] / 'fixtures/quality_regression.json').read_text(encoding='utf8'))
+    for case in cases['product_contract_cases']:
+        cell = {'review_key': case['name'], 'lang': case['lang']}
+        fix = {**cell, 'cn': case['cn'], 'status': 'KEEP', 'current': case['target']}
+        if not case['expected']:
+            decision = _validate_audit([fix], [{**cell, 'decision': 'ACCEPT'}])
+            assert decision[(case['name'], case['lang'])]['final'] == case['target']
+            continue
+        if not set(case['expected']) & {'semantic_limit_period_changed', 'semantic_action_condition_missing',
+                                        'semantic_negation_missing', 'quantity_duration_mismatch'}:
+            continue
+        with pytest.raises(ValueError, match='gameplay'):
+            _validate_audit([fix], [{**cell, 'decision': 'ACCEPT'}])
+        actual = {r.check_type for r in check_row(case['name'], case['cn'], case['target'], lang=case['lang'].lower())}
+        assert set(case['expected']) <= actual & DEFAULT_HARD_ISSUES
+
+
 def test_dialogue_accept_requires_meaning_evidence_and_disagreement_blocks():
-    fix = {"review_key": "a", "lang": "FR", "semantic_check_required": True}
+    fix = {"review_key": "a", "lang": "FR", "semantic_check_required": True,
+           "suggested": "Texte.", "current": "Original."}
     decision = {"review_key": "a", "lang": "FR", "decision": "ACCEPT", "final": "Texte."}
     with pytest.raises(ValueError, match="semantic"):
         _validate_audit([fix], [decision])
@@ -125,7 +165,7 @@ def test_blind_target_reading_does_not_receive_source_or_reviewer_reason():
                 assert payload['suggestions'][0]['independent_target_reading']['text'] == 'Original.'
                 return {'rows': [{'review_key': 'a', 'lang': 'FR', 'decision': 'REVERT', 'final': 'Original.'}]}
             assert payload["suggestions"][0]["independent_target_reading"]["predicate_object"] == "head"
-            return {"rows": [{"review_key": "a", "lang": "FR", "decision": "ACCEPT", "final": "Ne te fais pas de souci pour ta jolie petite tête."}]}
+            return {"rows": [{"review_key": "a", "lang": "FR", "decision": "REVISE", "final": "Ne te fais pas de souci pour ta jolie petite tête."}]}
 
     result = Client().audit_batch([{"review_key": "a", "lang": "FR", "suggested": "Ne te soucie pas de ta tête.",
                                    "cn": "不要为这事操心", "source_mode":"en", "translation_source":"Don't worry your pretty little head about it.",
@@ -209,7 +249,7 @@ def test_semantic_fixture_reaches_cache_and_audit_gates(tmp_path):
         path.write_text(json.dumps(row,ensure_ascii=False)+'\n',encoding='utf8')
         issues=cache_lint(path,target_langs=[case['lang']])['issues']
         assert any(x['type']=='known_semantic_regression' for x in issues)==case['blocked']
-        fix={**case,'review_key':str(index)}
+        fix={**case,'review_key':str(index),'suggested':case['target']}
         decision={'review_key':str(index),'lang':case['lang'],'decision':'ACCEPT','final':case['target']}
         if case['blocked']:
             with pytest.raises(ValueError,match='known semantic regression'):

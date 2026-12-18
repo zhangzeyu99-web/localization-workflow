@@ -35,10 +35,11 @@ from utils.language_config import SUPPORTED_TRANSLATION_LANGUAGES
 from utils.localization_quality_policy import (
     is_spoken_turn, purpose_fields, requires_name_semantic_check, requires_narrative_review, source_context, split_purpose,
 )
+from utils.localization_tradeoffs import change_kind, copy_role, validate_new_expansion, validate_review_length
 from utils.semantic_constraints import gameplay_facts, validate_gameplay
 from utils.quality_harness_terms import is_fixed_glossary_seed
 from utils.relay_wire_integrity import wire_markers_changed
-from utils.localization_tradeoffs import change_kind, copy_role, validate_new_expansion, validate_review_length
+from utils.semantic_regression import narrative_repair_hints
 from utils.structured_text_template import (
     ParsedTemplate,
     ReviewSlot,
@@ -152,7 +153,8 @@ def _review_signature(row: dict[str, Any], target_langs: list[str]) -> str:
             "reference_en": row.get("reference_en", ""),
             "reference_en_status": row.get("reference_en_status", "not_requested"),
             "context": source_context(row),
-            **({"narrative_review_required": True} if requires_narrative_review(row) else {}),
+            **({"narrative_review_version": 2} if row.get("narrative_review_required")
+               or requires_narrative_review(row) else {}),
             "dialogue_evidence": row.get("dialogue_evidence") or {},
             "risk_flags": row.get("risk_flags") or [],
             "tokens": row.get("tokens") or [],
@@ -225,7 +227,10 @@ def _language_context(value: Any, lang: str, *, english_reference: bool = False)
 
 
 def _language_review_row(row: dict[str, Any], lang: str) -> dict[str, Any]:
-    return {**row, 'translations': {lang: (row.get('translations') or {}).get(lang, '')},
+    current = (row.get('translations') or {}).get(lang, '')
+    hints = narrative_repair_hints(row, lang, current) if row.get('narrative_review_required') else []
+    return {**row, 'translations': {lang: current},
+            **({'confirmed_defect_hints': hints} if hints else {}),
             'context': _language_context(row.get('context') or '', lang),
             'term_hits': _language_context(row.get('term_hits') or [], lang, english_reference=True),
             'dialogue_evidence': _language_evidence(row.get('dialogue_evidence'), lang)}
@@ -270,9 +275,11 @@ def _is_high_risk_review_row(row: dict[str, object]) -> bool:
         or len(row.get("term_hits") or []) >= 3
         or explicit
         or purpose_fields(row)[0].get("editorial_hint")
-        or row.get("narrative_review_required")
-        or (row.get("source_mode") != "en" and gameplay_facts(source))
+        or str(row.get("reference_en_status") or "").startswith("conflict:")
         or row.get('name_semantic_check_required')
+        or row.get('narrative_review_required')
+        or (row.get("source_mode") != "en" and gameplay_facts(source))
+        or copy_role(row) in {"rule", "commerce", "counter", "notice"}
     )
 
 
@@ -558,12 +565,16 @@ def _validate_audit(
             raise ValueError(f"invalid audit decision: {decision}")
         if row.get('final') is not None and not isinstance(row['final'], str):
             raise ValueError('audit final must be text, not context references or objects')
-        final = str(row.get("final") or "")
-        if decision in {"ACCEPT", "REVISE"} and not final.strip():
-            raise ValueError("accepted audit decision requires final text")
         fix = trusted_fixes[(str(row["review_key"]), str(row["lang"]).upper())]
+        current = fix.get("current", fix.get("original"))
+        proposed = current if fix.get("status") == "KEEP" else fix.get("suggested")
+        # An ACCEPT is a pointer, not another translation. Validate legacy echoes too.
+        selected = current if decision == "REVERT" else row.get("final")
+        if decision == "ACCEPT" and selected is None:
+            selected = proposed
+        if not isinstance(selected, str) or not selected.strip():
+            raise ValueError(f"audit {decision} requires a nonblank selected text")
         from utils.structured_text_template import json_structure_issues
-        selected = str(fix.get('current', fix.get('original', '')) or '') if decision == 'REVERT' else final
         from utils.xlsx_translation_writeback import cell_text_issues
         if storage := cell_text_issues(selected):
             raise ValueError(f'audit final storage integrity failed: {storage}')
@@ -573,8 +584,7 @@ def _validate_audit(
         integrity = json_structure_issues(source, selected)
         if integrity:
             raise ValueError(f"audit {decision} JSON integrity failed: {integrity}")
-        validate_review_length(fix, row["lang"], fix.get("current", fix.get("original", "")), selected)
-        validate_gameplay(fix, row["lang"], selected)
+        validate_review_length(fix, row["lang"], current, selected)
         if fix.get('status') == 'KEEP' and decision == 'REVERT':
             raise ValueError('A KEEP audit must ACCEPT the current target or REVISE it; REVERT is unresolved')
         if is_fixed_glossary_seed(fix) and selected != str(fix.get('current') or ''):
@@ -586,9 +596,16 @@ def _validate_audit(
 
         if known_semantic_regressions(fix, str(row["lang"]), selected):
             raise ValueError("known semantic regression in accepted audit final")
+        if fix.get("source_mode") != "en":
+            from utils.quantity_guard import quantity_issues
+            from utils.semantic_constraints import semantic_constraint_issues
+            language = str(row["lang"]).lower().replace("_", "-").split("-")[0]
+            defects = semantic_constraint_issues(source, selected, language)
+            defects.extend(quantity_issues(source, selected, language))
+            if defects:
+                raise ValueError(f"decision changes a gameplay condition: {defects}")
         check = row.get("semantic_check")
-        narrative = bool(fix.get("narrative_review_required"))
-        if narrative or (fix.get("semantic_check_required") and decision in {"ACCEPT", "REVISE"}):
+        if fix.get("narrative_review_required") or (fix.get("semantic_check_required") and decision in {"ACCEPT", "REVISE"}):
             if not isinstance(check, dict) or any(
                 not isinstance(check.get(field), str) or not check[field].strip()
                 for field in ("source_meaning", "final_meaning")
@@ -596,23 +613,6 @@ def _validate_audit(
                 "meaning_preserved", "roles_preserved", "tone_preserved"
             )):
                 raise ValueError("dialogue semantic evidence missing or contradicts accepted change")
-        if narrative:
-            reading = row.get("independent_target_reading")
-            if (check.get("target_text") != selected or not isinstance(reading, dict)
-                    or reading.get("text") != selected or any(
-                        not isinstance(reading.get(field), str) or not reading[field].strip()
-                        for field in ("meaning", "predicate_object", "tone"))):
-                raise ValueError("narrative evidence must be bound to the selected final text")
-            if fix.get("target_neighbors"):
-                if (reading.get("review_key") != fix["review_key"] or reading.get("lang") != fix["lang"]
-                        or reading.get("target_neighbors") != fix["target_neighbors"]
-                        or not isinstance(reading.get("reader_effect"), str) or not reading["reader_effect"].strip()):
-                    raise ValueError("dialogue effect must be read with the selected language's adjacent turns")
-                verdict = row.get("narrative_check")
-                if (not isinstance(verdict, dict) or verdict.get("target_text") != selected
-                        or verdict.get("interaction_preserved") is not True
-                        or not isinstance(verdict.get("interaction_reason"), str) or not verdict["interaction_reason"].strip()):
-                    raise ValueError("dialogue interaction unresolved: verify the selected text in context")
         if fix.get('name_semantic_check_required'):
             if not _preserves_protected_tokens(str(fix.get('cn') or ''), selected, fix.get('protected_tokens')):
                 raise ValueError('name final must preserve protected tokens; cannot restore an unaudited target')
@@ -630,14 +630,18 @@ def _validate_audit(
                 for field in ('meaning', 'predicate_object', 'tone')
             ):
                 raise ValueError('name semantic reading must be bound to the selected final text')
+        if fix.get("narrative_review_required"):
+            _validate_narrative_selection(fix, row, selected, decision)
+        if decision == "ACCEPT" and selected != proposed:
+            raise ValueError("ACCEPT must preserve the suggestion verbatim; changed wording needs REVISE")
         normalized = {
             "review_key": str(row["review_key"]),
             "lang": str(row["lang"]).upper(),
             "decision": decision,
-            "final": final,
+            "final": selected,
             "reason": str(row.get("reason") or ""),
             **({"semantic_check": check} if isinstance(check, dict) else {}),
-            **({"narrative_check": row["narrative_check"]} if fix.get("target_neighbors") else {}),
+            **({"narrative_check": row["narrative_check"]} if fix.get("narrative_review_required") else {}),
             **({"independent_target_reading": row["independent_target_reading"]}
                if isinstance(row.get("independent_target_reading"), dict) else {}),
             **({"rejected_model_decision": row["rejected_model_decision"]}
@@ -722,6 +726,49 @@ def _retry_validated_cells(
     raise ValueError(f'cell validation failed after {attempt + 1} attempts: {feedback}; exhausted={sorted(blocked)}')
 
 
+def _validate_narrative_selection(fix: dict, row: dict, selected: str, decision: str) -> None:
+    reading = row.get("independent_target_reading")
+    verdict = row.get("narrative_check")
+    if (not isinstance(reading, dict) or reading.get("text") != selected
+            or str(reading.get("review_key")) != str(fix["review_key"])
+            or reading.get("lang") != fix["lang"]
+            or not all(isinstance(reading.get(k), str) and reading[k].strip()
+                       for k in ("meaning", "predicate_object", "tone", "speech_act", "referents", "fluency_reason"))
+            or reading.get("fluency") not in ("natural", "concrete_issue")
+            or reading.get("referent_status") not in ("clear", "ambiguous")):
+        raise ValueError("narrative blind reading missing or not bound to selected final text")
+    semantic = row.get("semantic_check")
+    if (not isinstance(semantic, dict) or semantic.get("target_text") != selected
+            or not all(isinstance(semantic.get(k), str) and semantic[k].strip()
+                       for k in ("source_meaning", "final_meaning"))
+            or any(semantic.get(k) is not True for k in ("meaning_preserved", "roles_preserved", "tone_preserved"))):
+        raise ValueError("narrative semantic evidence missing or not bound to selected final text")
+    if (not isinstance(verdict, dict) or verdict.get("target_text") != selected
+            or any(verdict.get(k) is not True for k in ("speech_act_preserved", "no_new_ambiguity", "natural_target"))):
+        raise ValueError("narrative audit unresolved: check commitment, referents and naturalness")
+    if fix.get("target_neighbors"):
+        if (reading.get("target_neighbors") != fix["target_neighbors"]
+                or not isinstance(reading.get("reader_effect"), str) or not reading["reader_effect"].strip()):
+            raise ValueError("dialogue effect must be read with the selected language's adjacent turns")
+        if (verdict.get("interaction_preserved") is not True
+                or not isinstance(verdict.get("interaction_reason"), str) or not verdict["interaction_reason"].strip()):
+            raise ValueError("dialogue interaction unresolved: compare the intended effect with the target reading")
+    if reading["fluency"] == "concrete_issue" and not (
+        isinstance(verdict.get("fluency_override_reason"), str) and verdict["fluency_override_reason"].strip()
+    ):
+        raise ValueError("narrative blind reading found a concrete fluency issue")
+    if reading["referent_status"] == "ambiguous" and not (
+        isinstance(verdict.get("referent_override_reason"), str) and verdict["referent_override_reason"].strip()
+    ):
+        raise ValueError("narrative blind reading found unresolved referent ambiguity")
+    if decision == "ACCEPT" and selected != fix.get("suggested"):
+        raise ValueError("narrative ACCEPT must preserve the suggestion; changed wording needs REVISE")
+    if selected != fix.get("current") and not (
+        isinstance(verdict.get("change_reason"), str) and verdict["change_reason"].strip()
+    ):
+        raise ValueError("narrative change requires a concrete defect in the original")
+
+
 VALID_AUDIT_POLICIES = ("all", "risk_tiered")
 _NUMERIC_OR_SYMBOL_RISK_RE = re.compile(r"(?:\d|%|％|\{[^{}]*\}|<[^>]+>)")
 _ACTION_RISK_RE = re.compile(
@@ -777,10 +824,10 @@ def _requires_independent_audit(
         return True, "numeric_or_markup"
     if _has_narrative_context(context):
         return True, "narrative_or_announcement"
-    if gameplay_facts(source) or copy_role(fix) in {"rule", "commerce", "counter", "notice"}:
-        return True, "gameplay_or_commerce"
-    if _ACTION_RISK_RE.search(source):
+    if _ACTION_RISK_RE.search(source) or re.search(r'限购|参与即|参加即|击杀后|胜利后', source):
         return True, "action_or_negation"
+    if gameplay_facts(source) or copy_role(fix) in {"rule", "commerce", "counter", "notice"}:
+        return True, "gameplay_or_entitlement"
     if len(source) > 80 or len(current) > 180 or any(
         separator in text for separator in ("\n", "\r", r"\n") for text in (source, current)
     ):
@@ -889,7 +936,7 @@ def run_deep_proofread(
         start_phase(manifest, "subagent_review")
         suggestions: list[dict[str, object]] = []
         review_scope = hashlib.sha256(
-            f"review-v7-existing-short-baseline:{_client_checkpoint_identity(reviewer)}".encode("utf-8")
+            f"review-v8-contextual-ui-brevity:{_client_checkpoint_identity(reviewer)}".encode("utf-8")
         ).hexdigest()[:16]
         review_checkpoint_dir = proof_dir / "review_batches" / review_scope
         review_checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -948,7 +995,7 @@ def run_deep_proofread(
         # directly into audit without waiting for slow sibling languages to finish review.
         trusted_rows = {str(row['review_key']): row for row in review_rows}
         audit_scope = hashlib.sha256(
-            f"audit-v10-existing-short-baseline:{_client_checkpoint_identity(auditor)}".encode("utf-8")
+            f"audit-v11-contextual-ui-brevity:{_client_checkpoint_identity(auditor)}".encode("utf-8")
         ).hexdigest()[:16]
         audit_checkpoint_dir = proof_dir / "audit_batches" / audit_scope
         audit_checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -998,8 +1045,8 @@ def run_deep_proofread(
                     'current': (trusted.get('translations') or {}).get(suggestion['lang'], ''),
                     'dialogue_evidence': _language_evidence(trusted.get('dialogue_evidence'), suggestion['lang']),
                     **({'narrative_review_required': True} if trusted.get('narrative_review_required') else {}),
-                    'semantic_check_required': bool(trusted.get('narrative_review_required'))
-                    or bool(trusted.get('dialogue_evidence')) or bool(trusted.get('name_semantic_check_required')) or any(
+                    'semantic_check_required': bool(trusted.get('narrative_review_required')) or bool(trusted.get('dialogue_evidence'))
+                    or bool(trusted.get('name_semantic_check_required')) or any(
                         'dialogue' in str(flag).lower() or 'idiom' in str(flag).lower()
                         for flag in (trusted.get('risk_flags') or [])
                     ),
@@ -1014,6 +1061,10 @@ def run_deep_proofread(
                     neighbors = _target_neighbors(fix['dialogue_evidence'], fix['lang'])
                     if neighbors:
                         fix['target_neighbors'] = neighbors
+                    for field in ('current', 'suggested'):
+                        hints = narrative_repair_hints(fix, fix['lang'], fix[field])
+                        if hints:
+                            fix[f'{field}_confirmed_defect_hints'] = hints
                 lang_fixes.append(fix)
 
             lang_decisions: list[dict[str, object]] = []
@@ -1062,12 +1113,27 @@ def run_deep_proofread(
                     if legacy.exists():
                         records = _read_jsonl(legacy)
                         if not any('cache_key' in row for row in records):
-                            accepted = _validate_audit(batch, records)
-                            _write_jsonl(_batch_checkpoint(audit_checkpoint_dir, 'audit-v1', batch), [
-                                {**row, 'cache_key': lang_cache_keys[cell]} for cell, row in accepted.items()
-                            ])
-                            lang_decisions.extend(accepted.values())
-                            continue
+                            # Legacy identity is the exact batch. Promote only unambiguous, valid cells.
+                            by_cell = {}
+                            for record in records:
+                                cell = (record.get('review_key'), str(record.get('lang', '')).upper())
+                                by_cell.setdefault(cell, []).append(record)
+                            accepted = {}
+                            for fix in missing:
+                                cell = (fix['review_key'], fix['lang'])
+                                hits = by_cell.get(cell, [])
+                                if len(hits) != 1:
+                                    continue
+                                try:
+                                    accepted.update(_validate_audit([fix], hits))
+                                except ValueError:
+                                    continue
+                            if accepted:
+                                _write_jsonl(_batch_checkpoint(audit_checkpoint_dir, 'audit-v1', batch), [
+                                    {**row, 'cache_key': lang_cache_keys[cell]} for cell, row in accepted.items()
+                                ])
+                                lang_reusable_audits.update({lang_cache_keys[cell]: row for cell, row in accepted.items()})
+                                missing = [r for r in missing if (r['review_key'], r['lang']) not in accepted]
                 for row in batch:
                     cached = lang_reusable_audits.get(lang_cache_keys[(row['review_key'], row['lang'])])
                     if cached is not None:
@@ -1337,6 +1403,8 @@ def run_deep_proofread(
         changed_cells = 0
         changed_by_lang: Counter[str] = Counter()
         copy_decisions: dict[str, Counter] = {}
+        protected_reverts = []
+        term_candidates = []
         output_rows: list[dict[str, Any]] = []
         issues: list[dict[str, Any]] = []
         for row, signature in zip(rows, signatures, strict=True):
@@ -1367,14 +1435,12 @@ def run_deep_proofread(
                     if suggestion is None:
                         continue
                     decision = audit[(signature, lang)]
-                    if decision["decision"] == "REVERT":
-                        copy_decisions.setdefault(role, Counter())["unchanged"] += 1
-                        continue
                     final_text = decision["final"] or suggestion["suggested"]
                     reasons.append(suggestion["reason"])
                     audit_reasons.append(decision["reason"])
                 retained = _preserves_protected_tokens(str(row.get('cn') or before), final_text, row.get("tokens") or [])
                 if not retained:
+                    protected_reverts.append({"key": row.get("key"), "lang": lang})
                     final_text = before
                 if signature in structured_signatures or not retained:
                     validate_review_length(row, lang, before, final_text)
@@ -1395,12 +1461,23 @@ def run_deep_proofread(
                         }
                     )
                     translations[lang] = final_text
+                    if role == "name" or any(hit.get("source") == row.get("cn")
+                                             for hit in row.get("term_hits") or []):
+                        term_candidates.append({
+                            **{key: row.get(key) for key in ("key", "source_file", "sheet", "row", "id", "cn")},
+                            "role": role, "lang": lang, "before": before, "candidate": final_text,
+                            "reason": issues[-1]["reason"], "audit_reason": issues[-1]["audit_reason"],
+                            "status": "needs_term_review",
+                        })
                     changed_cells += 1
                     changed_by_lang[lang] += 1
                     row_changed = True
             changed_rows += int(row_changed)
             output_rows.append({**row, "translations": translations})
         _write_jsonl(final_cache, output_rows)
+        _atomic_write_text(proof_dir / "term_candidates.json", json.dumps({
+            "schema": "review-term-candidates-v1", "approved": False, "candidates": term_candidates,
+        }, ensure_ascii=False, indent=2))
         elapsed = round(time.perf_counter() - overall_started, 3)
         summary = ProofreadSummary(
             final_cache=final_cache,
@@ -1422,8 +1499,6 @@ def run_deep_proofread(
             "audit_jsonl": str(audit_path),
             "summary_json": str(summary_path),
             "audit_policy": audit_policy,
-            "copy_decisions_by_role": copy_decisions,
-            "dialogue_effect_cells": sum(bool(row.get("target_neighbors")) for row in api_audit_fixes),
             "audited_cells": len(api_audit_fixes),
             "controller_decided_cells": len(audit),
             "audit_api_cells": len(api_audit_fixes),
@@ -1433,6 +1508,10 @@ def run_deep_proofread(
             "audit_reused_cells": len(api_audit_fixes) - sum(len(batch) for batch, _ in audit_jobs),
             "audited_keep_cells": sum(row["status"] == "KEEP" for row in api_audit_fixes),
             "changed_by_language": dict(sorted(changed_by_lang.items())),
+            "copy_decisions_by_role": copy_decisions,
+            "dialogue_effect_cells": sum(bool(row.get("target_neighbors")) for row in api_audit_fixes),
+            "term_candidate_count": len(term_candidates),
+            "protected_reverts": protected_reverts,
             "issues": issues,
         }
         _atomic_write_text(summary_path, json.dumps(payload, ensure_ascii=False, indent=2))

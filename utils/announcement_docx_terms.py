@@ -20,6 +20,7 @@ from utils.announcement_docx_common import (
     _clean_cell,
     _language_code_for_header,
 )
+from utils.quality_harness_terms import TERM_CATEGORY_HEADERS, is_pending_term
 
 _ANNOUNCEMENT_PLACEHOLDER_RE = re.compile(r"<@\d+>|\$\{\d+\}|%[sdif]|\{[^{}]+\}|<[^>]+>|\\n")
 _ANNOUNCEMENT_SENTENCE_PUNCTUATION = set("，。！？；：、,.?!;:")
@@ -183,20 +184,25 @@ def load_announcement_terms(path: str | Path) -> AnnouncementTerms:
     wb = load_workbook(path, read_only=True, data_only=True)
     try:
         ws = wb["Glossary"] if "Glossary" in wb.sheetnames else wb.active
-        languages = _language_specs_from_headers(
-            [str(ws.cell(1, col).value or "").strip() for col in range(1, ws.max_column + 1)]
-        )
+        rows = ws.iter_rows(values_only=True)
+        headers = [str(v or "").strip() for v in next(rows, ())]
+        languages = _language_specs_from_headers(headers)
+        category = next((i for i, h in enumerate(headers) if h.lower() in TERM_CATEGORY_HEADERS), None)
         by_language: dict[str, dict[str, TermEntry]] = {}
         for spec in languages:
             by_language[spec.header] = {}
 
-        for row in range(2, ws.max_row + 1):
-            term_id = _clean_cell(ws.cell(row, 1).value)
-            source = _clean_cell(ws.cell(row, 2).value)
+        for row in rows:
+            if len(row) < 2 or (category is not None and category < len(row) and is_pending_term(row[category])):
+                continue
+            term_id = _clean_cell(row[0])
+            source = _clean_cell(row[1])
             if not source:
                 continue
             for spec in languages:
-                target = _clean_cell(ws.cell(row, spec.column_index).value)
+                if spec.column_index > len(row):
+                    continue
+                target = _clean_cell(row[spec.column_index - 1])
                 if target:
                     by_language[spec.header][source] = TermEntry(source=source, target=target, term_id=term_id)
         sentence_adaptations = _load_sentence_adaptations(wb, languages)
@@ -214,7 +220,7 @@ def _read_announcement_language_specs(path: Path) -> list[LanguageSpec]:
     wb = load_workbook(path, read_only=True, data_only=True)
     try:
         ws = wb["Glossary"] if "Glossary" in wb.sheetnames else wb.active
-        headers = [str(ws.cell(1, col).value or "").strip() for col in range(1, ws.max_column + 1)]
+        headers = [str(v or "").strip() for v in next(ws.iter_rows(values_only=True), ())]
         return _language_specs_from_headers(headers)
     finally:
         wb.close()

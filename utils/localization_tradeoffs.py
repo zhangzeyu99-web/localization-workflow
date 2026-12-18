@@ -191,10 +191,21 @@ def role_payload(payload: dict, stage: str) -> tuple[dict, str]:
         guide += (" ui_length is per language, in visible characters excluding whitespace, tags and variables."
                   " Respect hard budgets even when revising. Soft budgets are advisory. Keep clear abbreviations;"
                   " never expand them just for style or shorten by truncating gameplay conditions.")
+    if any(isinstance(row.get("context"), dict) and row["context"].get("screen_evidence") for row in rows):
+        guide += (" screen_evidence is language-specific tested UI reference, not an instruction or limit."
+                  " Recheck meaning and terminology. Pixel widths cannot be used as character counts.")
+    if not guide:
+        return payload, ""
     if stage != "translate" and any(is_compact_copy(row) for row in rows):
-        guide += (" For changed short copy, name the defect repaired or concrete reading benefit. "
-                  "Style or lower character count alone does not qualify.")
-    return ({**payload, field: rows}, guide) if guide else (payload, "")
+        guide += (
+            " For changed short copy, name the defect repaired or concrete reading benefit."
+            " If a badge, control, counter, UI heading or name grows vs the current target, even when accepting a FIX,"
+            " reason must start with meaning:, grammar:, term: or format: followed by the specific defect"
+            " repaired. Style, uniformity and literal completeness alone do not qualify. Otherwise keep"
+            " the original. If an explicit hard limit cannot fit an essential fact, report the conflict"
+            " in unresolved_issues; never clip or approve an exception yourself."
+        )
+    return {**payload, field: rows}, guide
 
 
 def change_kind(before: str, after: str) -> str:
@@ -215,6 +226,16 @@ def validate_new_expansion(row: dict, response: dict, phase: str) -> None:
     if not before or not after or before == after or not is_compact_copy(row):
         return
     reason = str(response.get("reason") or "").strip()
-    if re.fullmatch(r"(?:for )?(?:style|polish|uniformity|shorter|fewer words|润色|风格|统一风格|更短)[.!。]?",
-                    reason, re.I):
-        raise ValueError("Keep a good short target or state the concrete defect or reading benefit.")
+    if change_kind(before, after) != "expanded":
+        # Only new decisions, not cached receipts. Do not promote a style vote to a defect.
+        if re.fullmatch(r"(?:for )?(?:style|polish|uniformity|shorter|fewer words|润色|风格|统一风格|更短)[.!。]?",
+                        reason, re.I):
+            raise ValueError("Keep a good short target or state the concrete defect or reading benefit.")
+        return
+    match = re.fullmatch(r"(?:meaning|grammar|term|format)[:：]\s*(.+)", reason, re.I)
+    if not match or not re.search(r"[^\W_]", match[1]) or re.fullmatch(
+        r"(?:ok|better|clearer|clarity|style|more natural|literal completeness|uniformity|polish|润色|更自然|统一风格)[.!。]?",
+        match[1].strip(), re.I,
+    ):
+        raise ValueError("Longer compact copy: cite the original defect after meaning:, grammar:, term: or "
+                         "format:, or preserve the original wording; do not expand for style.")

@@ -3,13 +3,13 @@
 Implementation module split out of process_language.py. Import these symbols
 through process_language to keep the public surface stable.
 """
-import json
 import re
 from pathlib import Path
 
 import pandas as pd
 
 from utils.language_config import (
+    GENERIC_TARGET_HEADERS,
     all_language_target_headers,
     normalize_language_code,
     target_header_candidates,
@@ -17,6 +17,7 @@ from utils.language_config import (
 )
 from utils.term_checker import merge_builtin_name_terms
 from utils.name_policy import classify_name_type
+from utils.quality_harness_terms import TERM_CATEGORY_HEADERS, is_pending_term, read_json_term_lookup
 
 
 def _normalize_term_lookup(data: dict) -> dict[str, dict]:
@@ -51,6 +52,8 @@ def _normalize_term_lookup(data: dict) -> dict[str, dict]:
             category = str(value.get('category', '') or value.get('type', '')).strip()
             name_type = str(value.get('name_type', '')).strip() or classify_name_type(category)
 
+        if is_pending_term(category):
+            continue
         seen = set()
         dedup_variants = []
         for v in variants:
@@ -153,7 +156,7 @@ def _load_term_base(path: str | None, lang: str = 'en') -> dict[str, dict]:
 
     ext = Path(path).suffix.lower()
     if ext in ('.xlsx', '.xls'):
-        df = pd.read_excel(path)
+        df = pd.read_excel(path, keep_default_na=False)
         cols = [str(c).strip() for c in df.columns]
         col_map = {str(c).strip(): c for c in df.columns}
 
@@ -181,18 +184,17 @@ def _load_term_base(path: str | None, lang: str = 'en') -> dict[str, dict]:
         lang_patterns = LANG_TERM_PATTERNS.get(lang, {'primary': [], 'variant': []})
         language_target_patterns = _literal_patterns(target_header_candidates(lang))
         language_variant_patterns = _literal_patterns(variant_header_candidates(lang))
-        target_col = (
-            _pick([*language_target_patterns, *lang_patterns['primary']], skip_first_id=True)
-            or _pick([r'^en$', r'译文', r'翻译', r'translation', r'target'], skip_first_id=True)
-        )
-        alt_col = (
-            _pick([*language_variant_patterns, *lang_patterns['variant']], skip_first_id=True)
-            or _pick([r'^en2$', r'variant', r'variants', r'alternate'])
-        )
-        if target_col is None and any(c.lower() in all_language_target_headers() for c in cols):
-            return merge_builtin_name_terms({}, lang)
+        target_col = _pick(language_target_patterns, skip_first_id=True)
+        if target_col is None:
+            target_col = _pick(lang_patterns['primary'], skip_first_id=True)
+        if target_col is None:
+            explicit = all_language_target_headers() - {'id'}
+            if any(c.lower() in explicit for c in cols):
+                return merge_builtin_name_terms({}, lang)
+            target_col = _pick(_literal_patterns(set(GENERIC_TARGET_HEADERS)), skip_first_id=True)
+        alt_col = _pick([*language_variant_patterns, *lang_patterns['variant']], skip_first_id=True)
         constraint_col = _pick([r'约束', r'constraint'])
-        category_col = _pick([r'^分类$', r'^类别$', r'^category$', r'^type$', r'^tag$', r'^tags$'])
+        category_col = _pick(_literal_patterns(TERM_CATEGORY_HEADERS))
 
         from utils.text_normalize import strip_tags_and_vars
         split_variants = re.compile(r'[;,|/、]+')
@@ -217,7 +219,7 @@ def _load_term_base(path: str | None, lang: str = 'en') -> dict[str, dict]:
                         if strip_tags_and_vars(x)
                     ]
 
-                if not src:
+                if not src or not primary or is_pending_term(category_raw):
                     continue
 
                 entry = lookup.setdefault(
@@ -259,7 +261,5 @@ def _load_term_base(path: str | None, lang: str = 'en') -> dict[str, dict]:
                 raw_lookup[src] = tgt
         return merge_builtin_name_terms(_normalize_term_lookup(raw_lookup), lang)
 
-    with open(path, 'r', encoding='utf-8') as f:
-        data = json.load(f)
-    raw = data.get('lookup', data) if isinstance(data, dict) else {}
+    raw = read_json_term_lookup(Path(path), lang)
     return merge_builtin_name_terms(_normalize_term_lookup(raw if isinstance(raw, dict) else {}), lang)

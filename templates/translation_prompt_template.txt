@@ -30,27 +30,28 @@ Style target:
 - Sentence case policy: {{style_rules.sentence_case}}
 
 Compact UI copy (default):
-- For buttons, badges, tabs, labels, status/error prompts and counters, use compact, natural wording in each language. Keep necessary action, object and scope. For a limit counter keep a short limit label unless the screen already identifies the cap. A repeating cap is per period, not a one-off duration; a bare total is not a permanent cap. Preserve counter tokens, order and separators such as {0}/{1}.
+- For buttons, badges, tabs, labels, status/error prompts and counters, default to compact, natural wording in each target language. For purchase limits, counts, quantities, and remaining amounts, use the necessary qualifier, label, and counter. Keep necessary event/daily/cumulative scope; omit purchase wording only where verified shop/item context makes it unambiguous. A repeating cap is per period, not a one-off duration; a bare total is not a permanent cap. Preserve counter tokens, order, and separators such as {0}/{1} exactly.
+- Keep this shortening local to the UI usage. Do not rename the glossary term or rewrite its occurrences in prose/dialogue, reopen old deliveries, or expand a user-approved accurate short label during proofreading without a concrete meaning or language defect.
 - Follow the current project prompt and the latest user-approved compact copy. Do not replace a suitable current version with an older local suggestion just because the suggestion has fewer characters.
 - Prefer common short verbs and direct action-result phrasing with clear necessary objects. Do not force pronouns, omitted objects, longer synonyms, or literary metaphors merely to minimize character count; keep natural, unambiguous contextual omissions.
 - Remove redundant descriptions while preserving gameplay-critical actions, objects, resources, quantities, conditions, restrictions, counts, ranges, negation, probabilities, and timing. Do not turn contextual shortening into a global proper-name change.
 - Keep English cells unchanged only where the user explicitly requires it. If those rows use English as the primary source, match its information scope in natural target-language wording; do not automatically freeze all English or switch source mode.
-- Apply explicit layout limits only to their specified fields and languages; do not infer a hard limit from source length. A two-line target needs the real font, size, text-box width, wrapping and dynamic values to verify. Flag an unresolvable fit rather than strip a required condition. Do not clip words, shrink the font, insert hard line breaks, or apply UI budgets to dialogue or mail.
+- Apply explicit layout limits only to their specified fields and languages; do not infer a hard limit from source length. A two-line target needs the real font, size, text-box width, wrapping, and dynamic values to verify; character count alone is not proof. If a natural meaning-preserving candidate cannot fit, flag the constraint rather than silently waive it or strip a required condition. Do not clip words, shrink the font, insert hard line breaks, or apply UI budgets to dialogue or mail.
 - Re-read the final copy for directness, clear actions and necessary objects, preserved meaning, redundant wording, and explicitly frozen values. Report language review separately from any unverified in-client layout; do not add an unsolicited full deep-review round.
 
 Brevity in existing translations:
-- Use the supplied suggested short translation as the baseline when designated; otherwise use the current translation.
-- Change only wording that would mislead players or is genuinely unnatural or hard to understand.
-- Keep reasonable contextual omissions. Do not restore source words just for literal completeness, stylistic polish, or uniform phrasing.
-- Preserve gameplay-critical distinctions and protected tokens; make the smallest necessary correction and explain the concrete need for any added words when review reasons are requested.
+- Use the supplied suggested short translation as the baseline when present; otherwise use the current translation.
+- Keep readable short UI wording and recognizable game shorthand in the verified context and target language. An activity tab can omit non-distinguishing duration, and a purchase panel can make purchase implied.
+- Restore the minimum necessary if the text would otherwise mislead players about a gameplay rule, condition or action. Check what a standalone notice has to say without the screen around it.
+- Make concise fixes for concrete grammar or comprehension defects. Preserve approved terms and protected tokens. Stylistic polish alone does not justify expansion.
 - Compare change counts and character-count deltas against the active baseline. Keep any comparison with the original long translation separate.
 
 Terminology:
 - Strong terms are mandatory. If the source contains a strong source term, the translation must use the required target unless the project profile gives an explicit exception.
 - Soft terms are references. Prefer them when natural, but do not force awkward or misleading wording.
+- For names and epithets, identify the head noun and each modifier's referent before choosing natural target wording. Never invent a place/entity by attaching a character trait to its setting. Preserve approved concise names without restoring decorative words literally. A concrete source/glossary meaning conflict requires scoped glossary correction before delivery; consistency alone does not validate the old translation.
 - Forbidden translations must not appear.
 - Character names, place names, item names, skill names, rarity names, system names, and repeated numbered entries must stay consistent.
-- For names and epithets, identify the head noun and each modifier's referent before choosing natural target wording. Never invent a place/entity by attaching a character trait to its setting. Preserve approved concise names without restoring decorative words literally. A concrete source/glossary meaning conflict requires scoped glossary correction before delivery; consistency alone does not validate the old translation.
 - For glossary rows explicitly categorized as skill names, English should preferably use no more than 2 readable words / 24 characters; keep meaning and uniqueness before length, and allow a longer exception when compression would distort the name.
 - For glossary rows explicitly categorized as place/location/map/region names, English should preferably use no more than 2 content words / 28 characters; articles and connectors do not count, and established natural place names may be longer.
 - For non-English targets, keep skill and place names compact at about 2 core semantic units, but follow natural target-language grammar instead of an English surface-word count.

@@ -121,6 +121,24 @@ class ProcessLanguageUILengthTests(unittest.TestCase):
         self.assertEqual(state.issues[0].check_type, "opaque_abbreviation")
         self.assertEqual(state.review_confidence, 0.95)
 
+    def test_explicit_title_type_survives_recheck(self):
+        from process_language import rerun_quality_review
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'typed.xlsx'
+            wb = Workbook()
+            ws = wb.active
+            ws.append(['ID', 'CN', 'EN', 'TextType'])
+            ws.append([1, '最后警告', 'Final Warning', 'chapter_title'])
+            wb.save(path)
+            wb.close()
+            _, _, states, _ = run_machine_review(str(path), lang='en')
+        self.assertEqual(states[1].text_type, 'chapter_title')
+        self.assertNotIn('title_case_overuse', {issue.check_type for issue in states[1].issues})
+        refreshed, _ = rerun_quality_review(states, term_lookup={}, lang='en')
+        self.assertEqual(refreshed[1].text_type, 'chapter_title')
+        self.assertNotIn('title_case_overuse', {issue.check_type for issue in refreshed[1].issues})
+
     def test_run_name_policy_checks_adds_ai_review_metadata_and_collision_warning(self):
         states = {
             10: RowState(10, "终焉之境", "Realm of the Final Ending"),

@@ -106,8 +106,11 @@ def test_failed_or_stale_effect_cannot_pass_even_with_a_fluent_target():
     receipt = _validate_audit([fix], [result])[("x", "EN")]
     assert _validate_audit([fix], [receipt])[("x", "EN")] == receipt
     with pytest.raises(ValueError, match="interaction unresolved"):
-        _validate_audit([fix], [dict(result, narrative_check={})])
+        _validate_audit([fix], [dict(result, narrative_check=dict(result["narrative_check"], interaction_preserved=False))])
     with pytest.raises(ValueError, match="adjacent turns"):
+        _validate_audit([fix], [dict(result, independent_target_reading=dict(
+            result["independent_target_reading"], target_neighbors={}))])
+    with pytest.raises(ValueError, match="blind reading"):
         _validate_audit([fix], [dict(result, independent_target_reading=dict(
             result["independent_target_reading"], lang="DE"))])
     result["narrative_check"].update(interaction_preserved=False, interaction_reason="Explains the joke too early.")

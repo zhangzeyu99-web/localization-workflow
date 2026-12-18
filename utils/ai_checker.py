@@ -14,13 +14,17 @@ from utils.localization_quality_policy import localization_quality_policy
 from utils.localization_tradeoffs import role_guidance, transport_row
 
 SHORT_TRANSLATION_REVIEW_POLICY = (
-    "When reviewing an existing suggested short translation, use that short version as the baseline, "
-    "not an older long translation. Change it only if it would mislead players or is genuinely unnatural "
-    "or hard to understand. Keep reasonable contextual omissions; do not restore source words merely "
-    "for literal completeness, stylistic polish, or uniform phrasing. Preserve gameplay-critical "
-    "distinctions, required terminology, and protected technical content. Make the smallest necessary "
-    "change; justify added words with a concrete misunderstanding or language defect. Judge changes "
-    "and character-count deltas against the supplied short version. "
+    "Use an existing suggested short translation as the baseline when supplied; otherwise use the "
+    "current translation. Keep readable short UI copy even without a separate suggestion or length "
+    "metadata. Keep recognizable game shorthand and reasonable contextual omissions in the verified UI "
+    "and target language. An activity tab may omit a non-distinguishing duration; a confirmed purchase "
+    "panel can make the purchase implied. Do not invent a screen context. Restore only what players need "
+    "to act correctly in a rule or standalone notice: eligibility, attempting versus winning, actors and "
+    "targets, key counts or timing, negation, and effect direction. Fix concrete grammar or comprehension "
+    "defects with the smallest natural change; do not expand for literal completeness, stylistic polish, "
+    "or uniform phrasing. When giving reasons, justify added words by naming the concrete defect. "
+    "Preserve approved terms and protected technical content. Judge changes against the active baseline "
+    "and compare character-count deltas against the supplied short version when present. "
     "When shortening, name the redundancy removed or the concrete reading benefit; fewer characters "
     "alone are not evidence.\n"
 )
@@ -813,6 +817,7 @@ def collect_recheck_rows(states, batches) -> list[dict]:
                 'id': state.row_id,
                 'original': state.original,
                 'translation': state.fixed_translation,
+                'text_type': getattr(state, 'text_type', '') or getattr(state, 'name_type', ''),
                 **({
                     'ui_length_policy': state.short_text_length_policy,
                     'ui_length_budget': state.short_text_budget,
@@ -820,7 +825,6 @@ def collect_recheck_rows(states, batches) -> list[dict]:
                     'ui_length_target_len': state.short_text_target_len,
                 } if getattr(state, 'short_text_length_policy', '') in {'hard', 'soft'} else {}),
                 'term_issue': issue_desc,
-                'text_type': getattr(state, 'text_type', '') or getattr(state, 'name_type', ''),
                 'source_mode': getattr(state, 'source_mode', 'cn'),
                 'reference_en': getattr(state, 'reference_en', ''),
                 'reference_en_status': getattr(state, 'reference_en_status', 'not_requested'),

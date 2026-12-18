@@ -59,24 +59,29 @@ def compact_review_packet(payload: dict) -> dict:
             at = text.find(cn)
             start = max(0, at - 80) if at >= 0 else 0
             excerpt = text[start:start + max(240, len(cn) + 80)]
-            if excerpt in seen:
+            signature = (source.get('sheet'), source.get('id'), source.get('context'), excerpt)
+            if signature in seen:
                 continue
-            seen.add(excerpt)
-            evidence.append({**{key: source[key] for key in ('file', 'sheet', 'row', 'id') if key in source},
+            seen.add(signature)
+            evidence.append({**{key: source[key] for key in ('file', 'sheet', 'row', 'id', 'context') if key in source},
                              'excerpt': excerpt, 'excerpt_only': excerpt != text})
             if len(evidence) == 2:
                 break
-        return {key: item[key] for key in ('cn', 'category', 'decision', 'reason', 'translations', 'missing_languages') if key in item} | {'evidence': evidence}
+        fields = ('cn', 'category', 'decision', 'reason', 'translations', 'missing_languages',
+                  'occurrences', 'ambiguous_languages', 'conflicting_languages')
+        return {key: item[key] for key in fields if key in item} | {'evidence': evidence}
 
     candidates = list(_candidates(payload).values())
     return {
         'candidates': [compact(item) for item in candidates if item.get('decision') != 'reject'],
         'existing_incomplete': [compact(item) for item in payload.get('existing_incomplete', [])],
+        'existing_conflicts': [compact(item) for item in payload.get('existing_conflicts', [])],
         'excluded_from_model_review': sum(item.get('decision') == 'reject' for item in candidates),
         'instructions': 'Judge durable naming value and translate only approved terms in one review. '
                         'Category, brevity or frequency alone is not approval. Keep ordinary prompts and '
                         'compositional variants in batch translation memory, not the permanent glossary. '
                         'Read full evidence by its source reference only when the excerpt is insufficient. '
+                        'Do not merge different usages or fill existing_conflicts by CN. '
                         'Do not scan or translate unrelated blank glossary rows.',
     }
 
@@ -137,6 +142,7 @@ def accept_glossary(*, request: Path, reviewed: Path, updated: Path, output: Pat
         raise ValueError('glossary sheets must remain unchanged')
     appended = {}
     existing_targets = {}
+    conflicting_cn = {item['cn'].casefold() for item in raw_payload.get('existing_conflicts', [])}
     old_names = set()
     filled_existing_cells = 0
     for name, old_rows in old.items():
@@ -155,7 +161,7 @@ def accept_glossary(*, request: Path, reviewed: Path, updated: Path, output: Pat
             options = target_header_candidates(canonical)
             # Prefer IDN to its ID alias, which may be the identifier column.
             cols[lang] = (headers.index(canonical) if canonical in headers
-                          else next((i for i, h in enumerate(headers) if h in options), None))
+                          else next((i for i, h in enumerate(headers) if h in options and h not in {'id', 'key', '索引id'}), None))
         target_cols = {col for col in cols.values() if col is not None}
         for index, old_row in enumerate(old_rows):
             new_row = rows[index]
@@ -165,6 +171,8 @@ def accept_glossary(*, request: Path, reviewed: Path, updated: Path, output: Pat
                 if before == after:
                     continue
                 if index > 0 and col in target_cols and before in (None, '') and isinstance(after, str) and after.strip():
+                    if 'cn' in headers and headers.index('cn') < len(old_row) and str(old_row[headers.index('cn')]).strip().casefold() in conflicting_cn:
+                        raise ValueError(f'ambiguous glossary term requires usage-specific review: {name}!R{index+1}')
                     filled_existing_cells += 1
                 else:
                     raise ValueError('existing glossary rows changed or reordered')
@@ -182,8 +190,8 @@ def accept_glossary(*, request: Path, reviewed: Path, updated: Path, output: Pat
         for row in rows[1:len(old_rows)]:
             cn = str(row[cn_col] or '').strip() if len(row) > cn_col else ''
             if cn:
-                existing_targets[cn] = {lang: row[col] if len(row) > col else None
-                                        for lang, col in cols.items()}
+                existing_targets.setdefault(cn, []).append({lang: row[col] if len(row) > col else None
+                                                            for lang, col in cols.items()})
         for row in rows[len(old_rows):]:
             cn = str(row[cn_col] or '').strip() if len(row) > cn_col else ''
             if not cn or cn in appended or cn in old_names:
@@ -197,9 +205,9 @@ def accept_glossary(*, request: Path, reviewed: Path, updated: Path, output: Pat
                     raise ValueError(f'approved glossary category changed: {cn}')
             appended[cn] = translations
     for item in raw_payload.get('existing_incomplete', []):
-        translations = existing_targets.get(item['cn'], {})
-        if any(not isinstance(translations.get(lang), str) or not translations[lang].strip()
-               for lang in data['target_languages']):
+        targets = existing_targets.get(item['cn'], [])
+        if not targets or any(not isinstance(row.get(lang), str) or not row[lang].strip()
+                              for row in targets for lang in data['target_languages']):
             raise ValueError(f"missing requested existing glossary translation: {item['cn']}")
     if set(appended) != set(included):
         raise ValueError('appended glossary terms must match approved candidates exactly')

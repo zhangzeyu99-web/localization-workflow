@@ -34,6 +34,10 @@ class LanguageRegistryConsistencyTests(unittest.TestCase):
 
 
 class LanguageAliasNormalizationTests(unittest.TestCase):
+    def test_existing_vn_and_traditional_chinese_columns_are_discoverable(self):
+        self.assertIn('vn',target_header_candidates('vi'))
+        self.assertIn('zh_tw',target_header_candidates('zh-tw'))
+
     def test_common_aliases_normalize_to_supported_codes(self):
         cases = {
             "英语": "en",

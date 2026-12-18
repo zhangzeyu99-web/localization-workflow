@@ -120,7 +120,8 @@ def score_review_predictions(fixture: dict, predictions: list[dict]) -> HarnessR
     from utils.semantic_constraints import GAMEPLAY_CHECKS
     from utils.structured_text_template import JSON_HARD_ISSUES
 
-    cases = fixture.get("review_cases", [])
+    historical = "review_cases" in fixture
+    cases = fixture["review_cases"] if historical else fixture.get("product_contract_cases", [])
     if not cases or len({case["name"] for case in cases}) != len(cases):
         raise ValueError("review comparison requires unique labeled cases")
     if not isinstance(predictions, list):
@@ -140,11 +141,14 @@ def score_review_predictions(fixture: dict, predictions: list[dict]) -> HarnessR
 
     for case in cases:
         name, current = case["name"], case["target"]
-        expected, reference = case["expected_action"], case["reference"]
-        if expected not in {"FIX", "KEEP", "COMPARE", "HOLD"} or not isinstance(reference, str) or not reference.strip():
-            raise ValueError(f"invalid action or reference: {name}")
-        if (expected == "KEEP" and reference != current) or (expected == "FIX" and reference == current):
-            raise ValueError(f"inconsistent review label: {name}")
+        if historical:
+            expected, reference = case["expected_action"], case["reference"]
+            if expected not in {"FIX", "KEEP", "COMPARE", "HOLD"} or not isinstance(reference, str) or not reference.strip():
+                raise ValueError(f"invalid action or reference: {name}")
+            if (expected == "KEEP" and reference != current) or (expected == "FIX" and reference == current):
+                raise ValueError(f"inconsistent review label: {name}")
+        else:
+            expected, reference = ("FIX" if case["expected"] else "KEEP"), None
         metrics[expected.lower() + "_cases"] += 1
         compact_control = expected == "KEEP" and is_compact_copy(case)
         if compact_control:
@@ -202,7 +206,7 @@ def score_review_predictions(fixture: dict, predictions: list[dict]) -> HarnessR
             fail(name, "pending_alternative")
         else:
             metrics[expected.lower() + "_" + status.lower()] += 1
-            if status == "FIX" and shortening and target == reference:
+            if historical and status == "FIX" and shortening and target == reference:
                 metrics["verified_shortening"] += 1
     for name in replies:
         fail(name, "unknown_case")
@@ -214,6 +218,26 @@ def run_fixture(fixture: dict, lang: str = 'en') -> HarnessResult:
         raise ValueError("private review cases require --review-predictions; they are not rule fixtures")
     cases = fixture.get('cases', [])
     result = HarnessResult(passed=True, total_cases=len(cases))
+    from utils.localization_tradeoffs import validate_new_expansion
+    for case in fixture.get("copy_decision_cases", []):
+        actual = []
+        try:
+            validate_new_expansion(case, case["response"], case["phase"])
+        except ValueError:
+            actual.append("unjustified_expansion")
+        result.total_cases += 1
+        result.issue_counts.update(actual)
+        if actual != case["expected"]:
+            result.passed = False
+            result.failures.append({"id": case["name"], "expected_issues": case["expected"], "actual_issues": actual})
+    from utils.large_text_multilingual_gate import pair_integrity_issues
+    for case in fixture.get("product_contract_cases", []):
+        actual = sorted({kind for kind, _ in pair_integrity_issues(case, case["lang"], case["target"])})
+        result.total_cases += 1
+        result.issue_counts.update(actual)
+        if actual != sorted(case["expected"]):
+            result.passed = False
+            result.failures.append({"id": case["name"], "expected_issues": case["expected"], "actual_issues": actual})
     from utils.semantic_constraints import semantic_constraint_issues
     for case in fixture.get('semantic_constraint_cases', []):
         actual = sorted({kind for kind, _ in semantic_constraint_issues(case['source'], case['target'], case['lang'])})
@@ -561,7 +585,7 @@ def merge_results(results: list[HarnessResult]) -> HarnessResult:
         merged.total_cases += result.total_cases
         merged.rows_scanned += result.rows_scanned
         merged.issue_counts.update(result.issue_counts)
-        merged.review_metrics.update(result.review_metrics)
         merged.issues.extend(result.issues)
         merged.failures.extend(result.failures)
+        merged.review_metrics.update(result.review_metrics)
     return merged

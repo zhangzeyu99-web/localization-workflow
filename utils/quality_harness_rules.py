@@ -47,12 +47,17 @@ DEFAULT_HARD_ISSUES = {
     'excel_text_too_long',
     'excel_escape_literal',
     'markup_binding_mismatch',
+    'translation_error_value',
+    'known_semantic_regression',
     *JSON_HARD_ISSUES,
     'number_missing',
     'semantic_entity_number_missing',
+    'semantic_printf_role_swapped',
+    'duplicated_tagged_rate',
     *GAMEPLAY_CHECKS,
     'semantic_enemy_scope_missing',
     'semantic_negation_missing',
+    'semantic_damage_stat_changed',
     'quantity_count_missing',
     'quantity_duration_mismatch',
     'quantity_per_hit_missing',
@@ -98,6 +103,17 @@ class HarnessResult:
     failures: list[dict] = field(default_factory=list)
     review_metrics: Counter = field(default_factory=Counter)
 
+    def review_rates(self) -> dict:
+        m = self.review_metrics
+        if any(self.issue_counts[key] for key in ("missing", "duplicate", "unknown_case", "invalid_reply")):
+            return {}
+        return {key: round(m[n] / m[d], 6) if m[d] else None for key, n, d in [
+            ("missed_defect_rate", "missed_defect", "fix_cases"),
+            ("unnecessary_edit_rate", "changed_good_text", "keep_cases"),
+            ("compact_expansion_rate", "compact_keep_expanded", "compact_keep_cases"),
+            ("structure_damage_per_change", "introduced_structure_error", "attempted_changes"),
+        ]}
+
     def to_dict(self) -> dict:
         return {
             'passed': self.passed,
@@ -106,25 +122,30 @@ class HarnessResult:
             'issue_counts': dict(self.issue_counts),
             'issues': self.issues,
             'failures': self.failures,
-            **({'review_metrics': dict(self.review_metrics)} if self.review_metrics else {}),
+            **({'review_metrics': dict(self.review_metrics), 'review_rates': self.review_rates()} if self.review_metrics else {}),
         }
 
 
-def check_row(row_id, source: str, translation: str, lang: str = 'en', punctuation_mode: str | None = None, *, text_type: str = '') -> list[CheckResult]:
+def check_row(row_id, source: str, translation: str, lang: str = 'en', punctuation_mode: str | None = None,
+              *, text_type: str = '') -> list[CheckResult]:
     """Run all row-level hard gates used by the harness."""
     results: list[CheckResult] = []
     source = str(source or '')
     translation = str(translation or '')
 
     results.extend(check_variables(row_id, source, translation))
-    from utils.large_text_multilingual_gate import pair_integrity_issues
-    for issue_type, detail in pair_integrity_issues({'cn': source}, lang, translation, punctuation_mode):
+    from utils.large_text_multilingual_gate import pair_integrity_issues, protected_tokens
+    for issue_type, detail in pair_integrity_issues({'cn': source, 'text_type': text_type}, lang, translation, punctuation_mode):
         if issue_type in {'translation_not_text', 'invalid_xml_character', 'excel_text_too_long', 'excel_escape_literal', 'markup_binding_mismatch',
-                          'number_missing', 'newline_mismatch', *JSON_HARD_ISSUES} and not any(r.check_type == issue_type for r in results):
+                          'translation_error_value', 'known_semantic_regression', 'number_missing', 'newline_mismatch', *JSON_HARD_ISSUES} and not any(r.check_type == issue_type for r in results):
             results.append(CheckResult(row_id, issue_type, 'error', detail, source, translation))
     for issue_type, detail in quantity_issues(source, translation, lang) + semantic_constraint_issues(source, translation, lang):
         results.append(CheckResult(row_id, issue_type, 'error', detail, source, translation))
-    results.extend(check_chinese_residue(row_id, translation, lang=lang))
+    prose_translation = translation
+    for token in protected_tokens({'cn': source}):
+        if CJK_PATTERN.search(token):
+            prose_translation = prose_translation.replace(token, '')
+    results.extend(check_chinese_residue(row_id, prose_translation, lang=lang))
     results.extend(check_readability(row_id, source, translation, lang=lang, text_type=text_type))
     results.extend(_check_surface_regressions(row_id, source, translation, lang=lang, punctuation_mode=punctuation_mode))
 

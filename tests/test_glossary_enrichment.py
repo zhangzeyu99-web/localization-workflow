@@ -135,6 +135,19 @@ def test_existing_blank_translations_may_be_filled(tmp_path):
     assert result['filled_existing_cells'] == 1
 
 
+def test_ambiguous_glossary_keeps_usage_and_cannot_fill_by_cn(tmp_path):
+    source, base, updated, candidates, request = fixture(tmp_path)
+    workbook(base, [[1, '星门', 'Star Gate', None, '地名']])
+    raw = json.loads(candidates.read_text(encoding='utf8'))
+    raw['existing_conflicts'] = [{'cn': '星门', 'evidence': [
+        {'source': '星门', 'context': meaning} for meaning in ['地名', '技能']]}]
+    candidates.write_text(json.dumps(raw), encoding='utf8')
+    data = prepare_request(inputs=[source], term_base=base, target_langs=['EN', 'ES'], candidates=candidates, output=request)
+    assert [r['context'] for r in data['review_packet']['existing_conflicts'][0]['evidence']] == ['地名', '技能']
+    with pytest.raises(ValueError, match='usage-specific'):
+        accept_glossary(request=request, reviewed=candidates, updated=updated, output=tmp_path / 'receipt.json')
+
+
 def test_existing_hit_must_be_complete(tmp_path):
     source, base, updated, candidates, request = fixture(tmp_path)
     workbook(base, [[1, '星门', 'Star Gate', None, '地名']])

@@ -35,6 +35,7 @@ UI_BREVITY_POLICY = (
     "objects, scope, counts, and counter token order and separators. For a limit counter, keep a "
     "short limit label unless the visible UI already identifies it as a cap. Express a repeating "
     "limit as per period, not as a one-off duration; a bare total does not mean a permanent cap. "
+    "Never substitute a week for a season, winning for participating, or a duration for a trigger. "
     "Only omit information that is redundant or already clear from verified context. Use approved or established game "
     "shorthand only when clear in the target language. In prose, remove filler while preserving "
     "rules and voice; do not apply UI budgets to dialogue or mail. For counters, purchase limits, "
@@ -60,8 +61,13 @@ VIETNAMESE_REVIEW_POLICY = (
     "replacement; for example, discovering is 'phát hiện', not 'gửi hiện'.\n"
 )
 
-
 NARRATIVE_REVIEW_POLICY = (
+    "For narrative_review_required=true, compare what is attempted, promised, possible or completed; "
+    "do not conflate a plan to search with a guarantee of finding. Identify who acts, who is affected "
+    "and what each clause or pronoun refers to. Check whether the target introduces a plausible wrong "
+    "reading the source does not have. Read dialogue aloud mentally in the target language and in its "
+    "register; flag concrete stiffness, calques or broken syntax, not alternate natural phrasing. "
+    "Preserve intentional hesitations, fragments, ambiguity and concise phrasing. "
     "Read adjacent turns together: preserve setup, misunderstanding, self-correction, sarcasm, "
     "flirtation, threat intensity and each speaker's voice where present. Preserve the effect "
     "without explaining a joke, inventing a punchline or making a serious line playful. "

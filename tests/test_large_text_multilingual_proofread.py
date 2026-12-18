@@ -875,6 +875,8 @@ class LargeTextMultilingualProofreadTests(unittest.TestCase):
             )
 
     def test_language_edit_only_rechecks_that_languages_related_scene(self) -> None:
+        from narrative_fixtures import narrative_receipts
+
         class KeepReviewer:
             checkpoint_identity = "language-isolated-reviewer"
 
@@ -897,10 +899,7 @@ class LargeTextMultilingualProofreadTests(unittest.TestCase):
                 self.cells.extend((row['cn'], row['lang']) for row in rows)
                 return [{'review_key': row['review_key'], 'lang': row['lang'], 'decision': 'ACCEPT',
                          'final': row['current'], 'reason': 'meaning preserved',
-                         'independent_target_reading': {'text': row['current'], 'meaning': row['current'],
-                                                        'predicate_object': 'line', 'tone': 'neutral'},
-                         'semantic_check': {'target_text': row['current'], 'source_meaning': row['cn'], 'final_meaning': row['cn'],
-                                            'meaning_preserved': True, 'roles_preserved': True, 'tone_preserved': True}}
+                         **narrative_receipts(row)}
                         for row in rows]
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1081,6 +1080,33 @@ class LargeTextMultilingualProofreadTests(unittest.TestCase):
             result = run_deep_proofread(path, initial_cache=initial, reviewer=FailingReviewer(), auditor=auditor)
             self.assertEqual(auditor.calls, 1)
             self.assertEqual(json.loads(result.final_cache.read_text(encoding='utf-8'))['translations']['EN'], 'Attack now')
+
+    def test_legacy_accept_echo_change_invalidates_only_that_cell(self):
+        audited = []
+        class CountingAuditor(Auditor):
+            def audit_batch(self, rows):
+                audited.extend(row['current'] for row in rows)
+                return super().audit_batch(rows)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            initial = root / 'initial.jsonl'
+            write_jsonl(initial, [{'key': str(i), 'cn': cn, 'context': 'ui', 'translations': {'EN': en}}
+                                  for i, (cn, en) in enumerate([('奥', 'Ult'), ('返回', 'Back')])])
+            manifest = build_manifest(work_dir=root / 'work', items_jsonl=initial, source_rows_jsonl=None,
+                                      target_langs=['EN'], workbook_count=1, relay_config=None, proofread_mode='full')
+            path = Path(manifest['manifest_path'])
+            run_deep_proofread(path, initial_cache=initial, reviewer=Reviewer(), auditor=Auditor())
+            for checkpoint in (root / 'work' / 'deep_proofread' / 'audit_batches').rglob('*.jsonl'):
+                records = [json.loads(line) for line in checkpoint.read_text(encoding='utf8').splitlines()]
+                for record in records:
+                    record.pop('cache_key', None)
+                    if record['final'] == 'Ult':
+                        record['final'] = 'Ultimate skill'
+                write_jsonl(checkpoint, records)
+            run_deep_proofread(path, initial_cache=initial, reviewer=FailingReviewer(), auditor=CountingAuditor())
+            self.assertEqual(audited, ['Ult'])
+            run_deep_proofread(path, initial_cache=initial, reviewer=FailingReviewer(), auditor=FailingAuditor())
 
     def test_review_rejects_incomplete_suggestion_contract(self) -> None:
         class BadReviewer:

@@ -10,6 +10,25 @@ from utils.quality_harness import load_fixture, run_fixture, scan_workbook
 
 
 class QualityHarnessTests(unittest.TestCase):
+    def test_offline_model_decisions_distinguish_precision_recall_and_expansion(self):
+        from utils.quality_harness import score_review_predictions
+        fixture = {"product_contract_cases": [
+            {"name": "badge", "cn": "奥", "lang": "EN", "target": "Ult", "expected": []},
+            {"name": "season", "cn": "赛季限购", "lang": "EN", "target": "Weekly limit",
+             "expected": ["semantic_limit_period_changed"]},
+        ]}
+        good = [{"name": "badge", "status": "KEEP"},
+                {"name": "season", "status": "FIX", "suggested": "Season limit"}]
+        self.assertTrue(score_review_predictions(fixture, good).passed)
+        wrong = [{"name": "badge", "status": "FIX", "suggested": "Ultimate Skill"},
+                 {"name": "season", "status": "KEEP"}]
+        self.assertEqual(score_review_predictions(fixture, wrong).issue_counts,
+                         {"lengthened_good_text": 1, "missed_defect": 1})
+        self.assertEqual(score_review_predictions(fixture, [good[0], good[0]]).issue_counts,
+                         {"duplicate": 1, "missing": 1})
+        self.assertEqual(score_review_predictions(fixture, [good[0], dict(good[1], suggested="Daily limit")]).issue_counts,
+                         {"unsafe_fix": 1})
+
     def test_repository_release_fixture(self):
         fixture = Path(__file__).resolve().parents[1] / 'fixtures' / 'quality_regression.json'
         result = run_fixture(load_fixture(fixture))

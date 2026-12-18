@@ -22,6 +22,10 @@ from process_language import _load_term_base
 from utils.excel_reader import get_text_pairs, read_language_file, resolve_language_index
 from utils.language_config import SUPPORTED_TRANSLATION_LANGUAGES, normalize_language_code
 from utils.localization_quality_policy import QUALITY_POLICY_VERSION, localization_quality_policy, requires_name_semantic_check
+from utils.localization_tradeoffs import (
+    compact_budget, copy_role, declared_type, role_guidance, type_columns, validate_review_length,
+)
+from utils.semantic_constraints import validate_gameplay
 from utils.name_policy import build_name_policy, resolve_name_type
 from utils.source_reference import (
     collect_english_references,
@@ -29,10 +33,6 @@ from utils.source_reference import (
 )
 from utils.term_checker import _select_longest_source_terms
 from utils.text_normalize import extract_vars, strip_tags_and_vars
-from utils.localization_tradeoffs import (
-    compact_budget, copy_role, declared_type, role_guidance, type_columns, validate_review_length,
-)
-from utils.semantic_constraints import validate_gameplay
 from utils.ui_detector import is_ui_text
 from utils.ui_length_checker import is_short_text_candidate
 
@@ -638,7 +638,7 @@ def _load_translation_cache(
         exact_term = (term_lookup or {}).get(source.strip(), {})
         exact_hits = [{'source': source, 'category': exact_term.get('category', '')}] if isinstance(exact_term, dict) else []
         is_name = requires_name_semantic_check({**row, 'cn': source, 'term_hits': exact_hits})
-        if is_name and row.get('language_quality_policy_version') != QUALITY_POLICY_VERSION:
+        if (lang == 'vi' or is_name) and row.get('language_quality_policy_version') != QUALITY_POLICY_VERSION:
             continue
         if is_name and term_lookup is not None and row.get('term_hits') != _term_hits(source, term_lookup):
             continue

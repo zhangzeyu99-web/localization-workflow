@@ -381,6 +381,7 @@ def prepare_ai_review(
             'id': s.row_id,
             'original': s.original,
             'translation': s.fixed_translation,
+            'text_type': s.text_type or s.name_type,
         }
         if include_term_priority:
             item['is_ui'] = s.is_ui
@@ -400,8 +401,6 @@ def prepare_ai_review(
             item['ui_length_source_len'] = int(s.short_text_source_len)
             item['ui_length_target_len'] = int(s.short_text_target_len)
             item['ui_length_budget'] = int(s.short_text_budget)
-        if s.text_type:
-            item['text_type'] = s.text_type
         if s.name_type:
             item['name_type'] = s.name_type
             item['name_policy'] = dict(s.name_policy)

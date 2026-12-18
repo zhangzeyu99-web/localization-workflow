@@ -427,6 +427,10 @@ def main(argv: list[str] | None = None) -> int:
     report.add_argument("--promised-by", help="Latest completion time actually shared, with timezone.")
     report.add_argument("--out", type=Path)
 
+    impact = sub.add_parser("term-impact", help="Identify only affected rows and languages without retranslation")
+    impact.add_argument("--manifest", required=True, type=Path)
+    impact.add_argument("--term-base", required=True, type=Path)
+    impact.add_argument("--out", type=Path)
     measure = sub.add_parser("measure", help="Report recorded relay usage without resuming a native run.")
     measure.add_argument("--manifest", required=True, type=Path)
 
@@ -545,6 +549,16 @@ def main(argv: list[str] | None = None) -> int:
         payload = {"manifest": manifest["manifest_path"], "status": workflow_status(manifest)}
         write_or_print(payload, args.out)
         return 0 if manifest["status"] == "api_smoke_passed" else 1
+    if args.command == "term-impact":
+        from utils.large_text_multilingual_pack import term_impact
+        impact = term_impact(load_manifest(args.manifest), args.term_base)
+        if args.out:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            with args.out.open("x", encoding="utf-8") as out:
+                json.dump(impact, out, ensure_ascii=False, indent=2)
+        else:
+            write_or_print(impact)
+        return 0
     if args.command == "status":
         manifest = load_manifest(args.manifest)
         reporting_path = args.manifest.with_suffix('.reporting.json')

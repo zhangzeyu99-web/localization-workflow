@@ -3,7 +3,7 @@ import json
 import pytest
 from openpyxl import Workbook
 
-from utils.large_text_multilingual_pack import prepare_pack
+from utils.large_text_multilingual_pack import prepare_pack, term_impact
 from utils.large_text_multilingual_proofread import _language_review_row, _requires_independent_audit
 
 
@@ -21,6 +21,70 @@ def _pack(tmp_path, source, languages=("EN",), **kwargs):
     pack = prepare_pack(inputs=[source], history_dirs=kwargs.pop("history_dirs", []), work_dir=tmp_path / "work",
                         target_langs=list(languages), term_base=kwargs.pop("term_base", None), **kwargs)
     return [json.loads(line) for line in pack.items_jsonl.read_text(encoding="utf8").splitlines()]
+
+
+def test_purpose_specific_context_without_importing_another_scene_or_old_targets(tmp_path):
+    source = _write(tmp_path / "story.xlsx", [
+        ["ID", "CN", "EN", "用途", "场景", "说话人", "界面", "系列", "备注"],
+        ["a", "等等", "Wait", "对白", "one", "A", "unused", "s1", "guess"],
+        ["b", "等等", "Old line", "对白", "one", "B"],
+        ["c", "等等", "Wait", "对白", "two", "C"],
+        ["d", "等等", "Wait", "按钮", "two", "Wrong", "Lobby"],
+        ["e", "铜币", "Coin", "道具名", "two", "C", "Shop", "Basic"],
+        ["f", "稍后", "Later", "旁白", "three"], ["g", "等等", "Wait", "对白", "three"]])
+    rows = _pack(tmp_path, source, task_mode="review")
+    first, second, third, button, name, narration, speech = [r["context"] for r in rows]
+    assert "next_turn" not in narration and "previous_turn" not in speech
+    assert first["next_turn"] == {"speaker": "B", "text": "等等"}
+    assert "screen" not in first and "series" not in first and "Old line" not in str(first)
+    assert "next_turn" not in second and "previous_turn" not in third
+    assert "speaker" not in button and "scene" not in button and button["screen"] == "Lobby"
+    assert name["series"] == "Basic"
+
+
+def test_unscoped_history_does_not_decide_button_or_noun(tmp_path):
+    old = tmp_path / "old"
+    old.mkdir()
+    _write(old / "history.xlsx", [["ID", "CN", "EN"], ["x", "装备", "Equipment"], ["y", "领取", "Claim"]])
+    path = _write(tmp_path / "game.xlsx", [
+        ["ID", "CN", "EN", "文本类型"], ["a", "装备", None, "按钮"],
+        ["b", "装备", None, "名词"], ["c", "领取"]])
+    rows = _pack(tmp_path, path, history_dirs=[old])
+    assert [r["seed_origin"] for r in rows] == ["api", "api", "history"]
+
+
+def test_single_button_term_is_not_a_noun_or_a_global_seed(tmp_path):
+    terms = _write(tmp_path / "terms.xlsx", [
+        ["CN", "EN", "用途"], ["装备", "Equip", "按钮"]])
+    source = _write(tmp_path / "input.xlsx", [
+        ["ID", "CN", "EN", "用途"], ["a", "装备", None, "按钮"],
+        ["b", "装备", None, "名词"], ["c", "装备"], ["d", "装备", None, "按钮：背包"]])
+    a, b, c, d = _pack(tmp_path, source, term_base=terms)
+    assert a["term_hits"][0]["translations"] == d["term_hits"][0]["translations"] == {"EN": "Equip"}
+    for row in (b, c):
+        assert "Equip" not in str(row["term_hits"]) and row["seed_origin"] == "api"
+        assert row["term_hits"][0]["ambiguous_languages"] == ["EN"]
+
+
+def test_language_and_sense_specific_term_impact_with_version_lineage(tmp_path):
+    source = _write(tmp_path / "input.xlsx", [
+        ["ID", "CN", "EN", "PT", "用途", "地区语言"],
+        ["a", "屏幕", None, None, "名词", "pt-PT"], ["b", "屏幕", None, None, "名词", "pt-BR"]])
+    def terms(version, pt):
+        return _write(tmp_path / (version+".xlsx"), [
+            ["概念ID", "CN", "EN", "PT", "用途", "地区语言", "版本", "批准来源"],
+            ["display", "屏幕", "Screen", pt, "名词", "pt-PT", version, "review"],
+            ["display", "屏幕", "Screen", "Tela", "名词", "pt-BR", version, "review"]])
+    a, b = _pack(tmp_path, source, ["EN", "PT"], term_base=terms("v1", "Ecrã"))
+    assert [r["term_hits"][0]["translations"]["PT"] for r in (a,b)] == ["Ecrã", "Tela"]
+    ledger = json.loads((tmp_path/"work"/"term_ledger.json").read_text(encoding="utf8"))
+    assert ledger["terms"][0]["approval"] == "review" and ledger["terms"][0]["version"] == "v1"
+    manifest = dict(manifest_path="manifest.json", inputs=dict(
+        target_languages=["EN","PT"], items_jsonl=str(tmp_path/"work"/"items.jsonl")))
+    assert term_impact(manifest, terms("v2", "Ecrã"))["review_required_cells"] == 0
+    diff = term_impact(manifest, terms("v3", "Visor"))
+    assert [(x["id"], x["lang"]) for x in diff["changes"]] == [("a", "PT")]
+    assert diff["writeback_approved"] is False
 
 
 def test_editorial_example_is_scoped_and_never_injects_reference_text(tmp_path):

@@ -143,9 +143,10 @@ def run_pipeline(*, task_dir: Path, api_concurrency: int = 4, retry_failed: bool
                     accepted = json.loads(previous_result.read_text(encoding='utf-8'))
                     directory = Path(accepted['delivery_dir'])
                     languages = kwargs['target_langs']
-                    readback = readback_gate(directory, target_langs=languages)
                     cache = Path(saved_manifest['artifacts'].get('final_cache') or saved_manifest['artifacts']['initial_cache'])
-                    exact = verify_translation_cache(directory, cache, languages)
+                    primary = cache if saved_manifest['inputs'].get('source_mode') == 'en' else None
+                    readback = readback_gate(directory, target_langs=languages, source_cache=primary)
+                    exact = verify_translation_cache(directory, cache, languages, inputs=kwargs['inputs'])
                     if readback.get('hard_blockers') or exact.get('hard_blockers'):
                         raise ValueError('completed delivery changed or failed readback; inspect before regenerating')
                     atomic_json(work_dir / 'resume_verification.json', {'readback': readback, 'exact': exact, 'new_api_requests': 0})
@@ -298,7 +299,7 @@ def _run_pipeline(
             marked_rows = [
                 {**row, 'translations': {}, 'seed_origin': 'api', 'source_mode': 'cn',
                  'translation_source': row['cn'], 'reference_en': '',
-                 'reference_en_status': 'not_requested', 'term_hits': _term_hits(row['cn'], terms)}
+                 'reference_en_status': 'not_requested', 'term_hits': _term_hits(row['cn'], terms, context=row.get('context'))}
                 for row in existing_rows
                 if row['key'] in marked_keys
             ]
@@ -368,6 +369,7 @@ def _run_pipeline(
         report_path=residue_report_path,
     )
     manifest = load_manifest(manifest_path)
+    manifest.setdefault("artifacts", {})["initial_cache"] = str(translation.cache_jsonl)
     manifest.setdefault("artifacts", {})["local_residue_repairs"] = str(residue_report_path)
     manifest.setdefault("phase_metrics", {})["local_residue_repair"] = {
         "changed_cells": residue_report["changed_cells"]
@@ -377,15 +379,22 @@ def _run_pipeline(
     initial_lint_path = work_dir / "cache_lint.json"
 
     def lint_initial() -> dict[str, Any]:
+        from utils.semantic_regression import NARRATIVE_REPAIR_HINTS
+
         result = cache_lint(
             translation.cache_jsonl,
             target_langs=target_langs,
             term_base=term_base,
         )
-        _write_json(initial_lint_path, result)
+        deferred = [
+            issue for issue in result["issues"]
+            if proofread_mode == "full" and issue["type"] == "known_semantic_regression"
+            and issue["detail"] in NARRATIVE_REPAIR_HINTS
+        ]
+        _write_json(initial_lint_path, {**result, **({"deferred_to_full_review": deferred} if deferred else {})})
         surface = scan_cache_surface(_read_jsonl(translation.cache_jsonl), target_langs)
         _write_json(work_dir / 'initial_surface_precheck.json', surface)
-        if result["hard_blockers"] and task_mode != 'review':
+        if result["hard_blockers"] > len(deferred) and task_mode != 'review':
             raise ValueError(f"cache-lint failed with {result['hard_blockers']} hard blockers")
         if surface['hard_blockers'] and proofread_mode not in {'sampled', 'full'}:
             raise ValueError(f"surface precheck failed with {surface['hard_blockers']} hard blockers")
@@ -476,8 +485,9 @@ def _run_pipeline(
     readback_path = work_dir / "readback_gate.json"
 
     def verify_delivery() -> dict[str, Any]:
-        result = readback_gate(delivery_dir, target_langs=target_langs)
-        exact = verify_translation_cache(delivery_dir, final_cache, target_langs)
+        result = readback_gate(delivery_dir, target_langs=target_langs,
+                               source_cache=final_cache if source_mode == "en" else None)
+        exact = verify_translation_cache(delivery_dir, final_cache, target_langs, inputs=inputs)
         result["cache_readback"] = exact
         result["issues"].extend(exact["issues"])
         result["hard_blockers"] += exact["hard_blockers"]

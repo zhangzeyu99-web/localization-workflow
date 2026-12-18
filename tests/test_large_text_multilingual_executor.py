@@ -102,9 +102,12 @@ class LargeTextMultilingualExecutorTests(unittest.TestCase):
         with patch.object(client, "_chat_json", return_value={"rows": [review]}) as chat:
             self.assertEqual(client.review_batch(rows, ["EN"]), [review])
             system, payload = chat.call_args.args
-            self.assertIn("otherwise use the current translation", system)
+            self.assertIn("buttons, badges, tabs", system)
             self.assertIn("existing suggested short translation", system)
+            self.assertIn("without a separate suggestion or length metadata", system)
             self.assertIn("reasonable contextual omissions", system)
+            self.assertIn("a confirmed purchase panel can make the purchase implied", system)
+            self.assertIn("attempting versus winning", system)
             self.assertIn("against the supplied short version", system)
             self.assertEqual(payload["rows"], rows)
 
@@ -118,6 +121,9 @@ class LargeTextMultilingualExecutorTests(unittest.TestCase):
             system, payload = chat.call_args.args
             self.assertIn("accurate, natural short copy unchanged", system)
             self.assertIn("existing suggested short translation", system)
+            self.assertIn("otherwise use the current translation", system)
+            self.assertIn("rule or standalone notice", system)
+            self.assertIn("effect direction", system)
             self.assertIn("REVERT expansions", system)
             self.assertEqual(payload["suggestions"][0]["current"], "No rewards")
             self.assertEqual(actual[0]["final"], "No rewards")

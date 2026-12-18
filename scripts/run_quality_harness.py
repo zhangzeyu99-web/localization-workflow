@@ -2,7 +2,8 @@
 
 Boundary: PRODUCT RUNTIME DEPENDENCY. The FastAPI backend invokes this script
 as a subprocess (see backend/app/workflow/qa.py). Keep the CLI contract stable
-and validate changes with `python -m pytest backend/tests -q`.
+and validate affected behavior locally. After an authorized Studio sync, its
+owner runs the affected integration checks, not the full upstream suite again.
 """
 from __future__ import annotations
 

@@ -14,11 +14,12 @@ from utils.language_config import (
     SOURCE_HEADERS, normalize_language_code, target_header_candidates, variant_header_candidates, workbook_headers,
 )
 from utils.large_text_multilingual_gate import protected_tokens
-from utils.localization_context import apply_feedback
-from utils.localization_quality_policy import requires_narrative_review, split_purpose
 from utils.localization_tradeoffs import declared_type, type_columns
+from utils.localization_quality_policy import requires_narrative_review, split_purpose
+from utils.localization_context import add_scene_context, apply_feedback, context_columns, enrich_context
 from utils.quality_harness_terms import (
-    CHARACTER_NAME_CATEGORIES, _split_term_variants, name_category_from_note, term_enforcement_kind,
+    CHARACTER_NAME_CATEGORIES, TERM_CATEGORY_HEADERS, _split_term_variants, is_pending_term,
+    name_category_from_note, term_enforcement_kind,
 )
 from utils.source_reference import (
     EnglishReferenceStatus,
@@ -27,7 +28,6 @@ from utils.source_reference import (
 )
 
 
-TERM_CATEGORY_HEADERS = {"分类", "类别", "术语分类", "category", "type"}
 STRICT_TERM_CATEGORIES = CHARACTER_NAME_CATEGORIES
 
 
@@ -72,6 +72,7 @@ def _language_columns(
     target_langs: list[str],
     *,
     excluded_columns: set[int] | None = None,
+    allow_partial: bool = False,
 ) -> dict[str, int]:
     excluded_columns = excluded_columns or set()
     columns: dict[str, int] = {}
@@ -81,6 +82,8 @@ def _language_columns(
         matches = [i for i, header in enumerate(headers) if i not in excluded_columns
                    and header not in {"id", "key", "索引id"} and header in candidates]
         if not matches:
+            if allow_partial:
+                continue
             raise _MissingLanguageColumn(f"missing target language column: {raw_lang}")
         if len(matches) != 1 or matches[0] in columns.values():
             raise ValueError(f"ambiguous target language column: {raw_lang}")
@@ -93,14 +96,53 @@ def _is_strict_term_category(value: object) -> bool:
     return category in {item.casefold() for item in STRICT_TERM_CATEGORIES}
 
 
-def _load_terms(path: Path | None, target_langs: list[str]) -> list[dict[str, Any]]:
+def _combine_term_rows(source: str, records: list[dict], *, resolved: bool = False) -> dict:
+    """Combine complementary translations only within an unambiguous sense."""
+    scopes = {(r["category"], r.get("usage", ""), r.get("concept_id"), r.get("locale"), r.get("screen"))
+              for r in records}
+    values: dict[str, set[str]] = {}
+    for record in records:
+        for lang, text in record["translations"].items():
+            values.setdefault(lang, set()).add(text)
+    ambiguous = [lang for lang, choices in values.items() if len(scopes) != 1 or len(choices) != 1]
+    if len({r["reference_en"] for r in records if r["reference_en"]}) > 1:
+        ambiguous = list(values)
+    translations = {lang: next(iter(texts)) for lang, texts in values.items() if lang not in ambiguous}
+    if ambiguous or (not resolved and any(r.get("locale") or r.get("screen") or r.get("usage") for r in records)):
+        return {"source": source, "translations": translations, "senses": records,
+                "ambiguous_languages": ambiguous, "required": bool(translations), "enforcement": "shared"}
+    combined = {k: v for k, v in records[0].items() if k not in {"sheet", "row", "id", "usage"}}
+    combined["reference_en"] = next((r["reference_en"] for r in records if r["reference_en"]), "")
+    for name in ("required", "strict"):
+        combined[name] = any(r[name] for r in records)
+    variants: dict[str, list] = {}
+    for record in records:
+        for lang, words in record.get("accepted_variants", {}).items():
+            variants[lang] = list(dict.fromkeys(variants.get(lang, []) + list(words)))
+    if variants:
+        combined["accepted_variants"] = variants
+    return {"source": source, **combined, "translations": translations}
+
+
+def _load_terms(path: Path | None, target_langs: list[str], *, ledger: list | None = None) -> list[dict[str, Any]]:
     if path is None:
         return []
     if path.suffix.lower() == ".json":
         from utils.approved_name_snapshot import load_snapshot
 
-        return load_snapshot(path, target_langs)
+        snapshot = load_snapshot(path, target_langs)
+        active = []
+        for term in snapshot:
+            if is_pending_term(term.get("category")):
+                if ledger is not None:
+                    ledger.append({**term, "required": False, "strict": False, "enforcement": "pending"})
+                continue
+            active.append(term)
+            if ledger is not None:
+                ledger.append(term)
+        return active
     workbook = load_workbook(path, read_only=True, data_only=True)
+    terms: dict[str, list[dict]] = {}
     try:
         for sheet in workbook.worksheets:
             _reset_stale_dimensions(sheet)
@@ -110,22 +152,22 @@ def _load_terms(path: Path | None, target_langs: list[str]) -> list[dict[str, An
             id_col = _find_header(headers, {"id", "key", "索引id"})
             source_col = _find_header(headers, {header.lower() for header in SOURCE_HEADERS})
             category_col = _find_header(headers, TERM_CATEGORY_HEADERS)
+            usage_col = _find_header(headers, {"用途", "文本类型", "text_type", "usage"})
+            metadata = {key: _find_header(headers, names) for key, names in {
+                "concept_id": {"概念id", "concept_id"}, "version": {"版本", "version"},
+                "approval": {"批准来源", "approval_source"}, "locale": {"地区语言", "locale"},
+                "screen": {"适用界面", "screen"},
+            }.items()}
             note_col = _find_header(headers, {"备注", "note", "notes"})
             english_col = _find_header(headers, target_header_candidates("en"))
             if source_col is None:
                 continue
-            try:
-                language_columns = _language_columns(
-                    headers,
-                    target_langs,
-                    excluded_columns={id_col} if id_col is not None else set(),
-                )
-            except _MissingLanguageColumn:
+            language_columns = _language_columns(headers, target_langs, allow_partial=True)
+            if not language_columns:
                 continue
             variant_columns = {lang: _find_header(headers, variant_header_candidates(lang))
                                for lang in language_columns}
-            terms: dict[str, dict[str, Any]] = {}
-            for values in iterator:
+            for row_number, values in enumerate(iterator, 2):
                 source = values[source_col] if source_col < len(values) else None
                 if source in (None, ""):
                     continue
@@ -133,7 +175,8 @@ def _load_terms(path: Path | None, target_langs: list[str]) -> list[dict[str, An
                     lang: str((values[column] if column < len(values) else "") or "").strip()
                     for lang, column in language_columns.items()
                 }
-                if all(translations.values()):
+                translations = {lang: term for lang, term in translations.items() if term}
+                if str(source).strip():
                     category = (
                         str((values[category_col] if category_col < len(values) else "") or "").strip()
                         if category_col is not None
@@ -145,26 +188,36 @@ def _load_terms(path: Path | None, target_langs: list[str]) -> list[dict[str, An
                     kinds = {term_enforcement_kind(str(source), target, category, reference_en=reference_en)
                              for target in translations.values()}
                     strict = 'person' in kinds
-                    terms[str(source).strip()] = {
+                    record = {
+                        "sheet": sheet.title, "row": row_number,
+                        "id": str(values[id_col]) if id_col is not None and id_col < len(values) else "",
+                        "usage": str(values[usage_col] or "").strip() if usage_col is not None and usage_col < len(values) else "",
                         "translations": translations,
                         "category": category,
                         "required": bool(kinds & {'person', 'strong'}),
                         "strict": strict,
                         "reference_en": reference_en,
-                        "enforcement": "shared",
+                        "enforcement": "pending" if is_pending_term(category) else "shared",
                     }
                     variants = {lang: _split_term_variants(values[column])
                                 for lang, column in variant_columns.items()
-                                if column is not None and column < len(values) and values[column]}
+                                if lang in translations and column is not None and column < len(values) and values[column]}
                     if variants:
-                        terms[str(source).strip()]['accepted_variants'] = variants
-            return [
-                {"source": source, **metadata}
-                for source, metadata in sorted(terms.items(), key=lambda item: len(item[0]), reverse=True)
-            ]
+                        record['accepted_variants'] = variants
+                    attributes = {key: str(values[col]).strip() for key, col in metadata.items()
+                                  if col is not None and col < len(values) and values[col] not in (None, "")}
+                    if ledger is not None:
+                        ledger.append({"source": str(source).strip(), **record, **attributes,
+                                       "missing_languages": [lang for lang in target_langs if lang not in translations]})
+                    if not translations or record["enforcement"] == "pending":
+                        continue
+                    for key in ("concept_id", "locale", "screen"):
+                        if key in attributes:
+                            record[key] = attributes[key]
+                    terms.setdefault(str(source).strip(), []).append(record)
+        return [_combine_term_rows(source, terms[source]) for source in sorted(terms, key=len, reverse=True)]
     finally:
         workbook.close()
-    return []
 
 
 def _load_history(history_dirs: list[Path], target_langs: list[str]) -> dict[str, dict[str, str]]:
@@ -213,11 +266,31 @@ def _load_history(history_dirs: list[Path], target_langs: list[str]) -> dict[str
     return memory
 
 
-def _term_hits(text: str, terms: list[dict[str, Any]], limit: int = 12, *, source_en: str | None = None) -> list[dict[str, Any]]:
+def _term_hits(text: str, terms: list[dict[str, Any]], limit: int = 12, *,
+               source_en: str | None = None, context: Any = None) -> list[dict[str, Any]]:
     hits: list[dict[str, Any]] = []
     occupied: list[tuple[int, int]] = []
     for term in terms:
         source = term["source"]
+        if term.get("senses") and source in text:
+            # A broad context inferred from a filename is not an explicit term sense.
+            ctx = context if isinstance(context, dict) else {}
+            usage = ctx.get("text_type") if source == text else None
+            matching = [r for r in term["senses"]
+                        if all(not r.get(k) or r[k] == ctx.get(k) for k in ("screen", "locale"))]
+            by_usage = [r for r in matching if usage and usage == (r["usage"] or r["category"])]
+            if usage and not by_usage:
+                # A scene suffix narrows the context, not the declared purpose.
+                head = split_purpose(usage)[0]
+                by_usage = [r for r in matching if head and (r["usage"] or r["category"]).casefold() == head]
+            matching = by_usage or [r for r in matching if not r["usage"]]
+            if matching:
+                term = _combine_term_rows(source, matching, resolved=True)
+                term.pop("senses", None)
+            else:
+                # A scoped term must not leak its target text to unrelated prompts or history seeds.
+                term = {"source": source, "translations": {}, "required": False, "ambiguous_languages": sorted({
+                    lang for r in term["senses"] for lang in r["translations"]})}
         english = str(term.get("reference_en") or "")
         # 英语主源已省略的人名，不从中文参考强行补回；cn/cn+en 保持原约束。
         if source_en is not None and term.get("strict") and english and not re.search(
@@ -271,6 +344,40 @@ def _is_retranslate_marked(status_values: list[object], text_type: str) -> bool:
     ) or any(marker in split_purpose(text_type)[0] for marker in _RETRANSLATE_TEXT_TYPE_MARKERS)
 
 
+def term_impact(manifest: dict, updated: Path) -> dict:
+    """Re-resolve each original hit with its own sense. No cache or workbook writes."""
+    languages = manifest["inputs"]["target_languages"]
+    terms = _load_terms(updated, languages)
+    changed = []
+
+    def selected(hits, language):
+        return [{
+            "source": hit["source"], "target": hit["translations"].get(language),
+            "ambiguous": language in hit.get("ambiguous_languages", []),
+            "variants": sorted(hit.get("accepted_variants", {}).get(language, [])),
+            "category": hit.get("category"), "concept_id": hit.get("concept_id"),
+            "required": hit.get("required"), "strict": hit.get("strict"),
+        } for hit in hits if hit.get("translations", {}).get(language)
+                or language in hit.get("ambiguous_languages", [])]
+
+    with Path(manifest["inputs"]["items_jsonl"]).open(encoding="utf-8-sig") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            hits = _term_hits(row["cn"], terms, context=row.get("context"),
+                              source_en=row.get("translation_source") if row.get("source_mode") == "en" else None)
+            for language in languages:
+                before = selected(row.get("term_hits", []), language)
+                after = selected(hits, language)
+                if before != after:
+                    changed.append({k: row.get(k) for k in ("key", "source_file", "sheet", "id", "row", "cn")})
+                    changed[-1].update(lang=language, before=before, after=after)
+    return {"schema": "term-impact-v1", "manifest": manifest["manifest_path"],
+            "proposed_glossary": str(updated.resolve()), "review_required_cells": len(changed),
+            "changes": changed, "writeback_approved": False}
+
+
 def load_style_hint(path: Path | None) -> str:
     return Path(path).read_text(encoding="utf-8-sig").strip() if path is not None else ""
 
@@ -296,15 +403,17 @@ def prepare_pack(
         raise ValueError("task_mode must be translate or review")
     if source_mode != "cn" and "EN" in target_langs:
         raise ValueError("source_mode cn+en/en requires EN to be a reference, not a target language")
-    terms = _load_terms(term_base, target_langs)
+    ledger = []
+    terms = _load_terms(term_base, target_langs, ledger=ledger)
     history = _load_history(history_dirs, target_langs)
-    exact_terms = {term["source"]: term["translations"] for term in terms}
+    exact_terms = {term["source"]: term for term in terms}
     rows: list[dict[str, Any]] = []
     seed_memory: dict[str, dict[str, str]] = {}
     english_column_name = ""
     english_usable = 0
     english_empty = 0
     english_chinese = 0
+    english_conflicts = 0
 
     for input_path in inputs:
         workbook = load_workbook(input_path, read_only=True, data_only=False)
@@ -317,13 +426,7 @@ def prepare_pack(
                 id_col = _find_header(headers, {"id", "key", "索引id"})
                 source_col = _find_header(headers, {header.lower() for header in SOURCE_HEADERS})
                 types = type_columns(headers)
-                scene_columns = {
-                    key: hits[0] for key, aliases in (
-                        ("scene", {"场景", "场景id", "scene", "scene_id"}),
-                        ("speaker", {"说话人", "说话角色", "speaker"}),
-                        ("addressee", {"说话对象", "受话人", "addressee"}),
-                    ) if len(hits := [i for i, h in enumerate(headers) if h in aliases]) == 1
-                }
+                purpose_columns = context_columns(headers)
                 binding_columns = {}
                 if lqa_evidence:
                     for field, aliases in (("screen", {"界面", "界面位置", "screen", "screen_id"}),
@@ -381,24 +484,22 @@ def prepare_pack(
                             row_context["project_style"] = style_hint
                         if text_type:
                             row_context["text_type"] = text_type
-                            if requires_narrative_review({"context": row_context}):
-                                for field, index in scene_columns.items():
-                                    if index < len(values) and values[index] is not None:
-                                        value = str(values[index]).strip()
-                                        if value and not value.startswith("="):
-                                            row_context[field] = value
+                    row_context = enrich_context(row_context, source_text, purpose_columns, values)
                     if source_mode == "cn" or use_current_cn:
                         reference_en = ""
                         reference_status = "not_requested"
                     else:
                         reference_raw = values[english_col] if english_col is not None and english_col < len(values) else None
-                        reference = classify_english_reference(reference_raw)
+                        reference = classify_english_reference(
+                            reference_raw, primary_cn=source_text if source_mode == "cn+en" else "")
                         reference_en = reference.text
                         reference_status = reference.status
                         if reference_status == "usable":
                             english_usable += 1
                         elif reference_status == "missing":
                             english_empty += 1
+                        elif reference_status.startswith("conflict:"):
+                            english_conflicts += 1
                         else:
                             english_chinese += 1
                         if source_mode == "en" and reference_status != "usable":
@@ -407,12 +508,18 @@ def prepare_pack(
                                 f"{input_path.name}:{sheet.title}!R{row_index} status={reference_status}"
                             )
                     translation_source = reference_en if source_mode == "en" and not use_current_cn else source_text
-                    if source_text in history:
+                    term_hits = _term_hits(source_text, terms, context=row_context,
+                                           source_en=reference_en if source_mode == "en" and not use_current_cn else None)
+                    exact = exact_terms.get(source_text)
+                    seedable = source_mode == "cn" and not use_current_cn and task_mode == "translate"
+                    if (seedable and exact and not exact.get("senses")
+                            and all(exact["translations"].get(lang) for lang in target_langs)):
+                        seed_memory[source_text] = exact["translations"]
+                        seed_origin = "glossary_exact"
+                    elif (seedable and source_text in history and not term_hits and not text_type
+                          and not (isinstance(row_context, dict) and purpose_columns.keys() & row_context.keys())):
                         seed_memory[source_text] = history[source_text]
                         seed_origin = "history"
-                    elif source_text in exact_terms:
-                        seed_memory[source_text] = exact_terms[source_text]
-                        seed_origin = "glossary_exact"
                     else:
                         seed_origin = "api"
                     row = {
@@ -428,7 +535,7 @@ def prepare_pack(
                         "reference_en": reference_en,
                         "reference_en_status": reference_status,
                         "tokens": protected_tokens({"cn": source_text}),
-                        "term_hits": _term_hits(source_text, terms, source_en=reference_en if source_mode == "en" and not use_current_cn else None),
+                        "term_hits": term_hits,
                         "seed_origin": "existing" if task_mode == "review" else seed_origin,
                         "translations": current_translations,
                         **({"retranslate_marked": True} if row_marked else {}),
@@ -449,6 +556,7 @@ def prepare_pack(
             lqa_evidence or any(requires_narrative_review(row) for row in rows)):
         raise ValueError("Ambiguous workbook names for editorial cases or dialogue context")
 
+    add_scene_context(rows)
     feedback = apply_feedback(rows, lqa_evidence, lqa_scope, target_langs)
     if lqa_evidence:
         for row in rows:
@@ -456,6 +564,14 @@ def prepare_pack(
                 row.pop(field, None)
 
     work_dir.mkdir(parents=True, exist_ok=True)
+    if term_base:
+        stat = term_base.stat()
+        from utils.relay_runtime import atomic_json
+        atomic_json(work_dir / "term_ledger.json", {
+            "schema": "term-ledger-v1", "source": str(term_base.resolve()),
+            "mtime_ns": stat.st_mtime_ns, "size": stat.st_size,
+            "languages": target_langs, "terms": ledger,
+        })
     items_path = work_dir / "items.jsonl"
     source_rows_path = work_dir / "source_rows.jsonl"
     stats_path = work_dir / "prepare_stats.json"
@@ -512,10 +628,11 @@ def prepare_pack(
                 "english_reference_status": (
                     EnglishReferenceStatus(
                         column=english_column_name,
-                        total_rows=english_usable + english_empty + english_chinese,
+                        total_rows=english_usable + english_empty + english_chinese + english_conflicts,
                         usable_rows=english_usable,
                         empty_rows=english_empty,
                         chinese_rows=english_chinese,
+                        conflicting_rows=english_conflicts,
                     ).to_dict()
                     if source_mode != "cn"
                     else None

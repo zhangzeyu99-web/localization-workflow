@@ -11,7 +11,11 @@ from openpyxl import load_workbook
 
 def load_snapshot(path: Path, target_langs: list[str]) -> list[dict]:
     data = json.loads(path.read_text(encoding="utf-8-sig"))
-    if data.get("schema") != "approved-name-snapshot-v1" or not isinstance(data.get("terms"), list):
+    return validate_snapshot(data, target_langs)
+
+
+def validate_snapshot(data: dict, target_langs: list[str]) -> list[dict]:
+    if not isinstance(data, dict) or data.get("schema") != "approved-name-snapshot-v1" or not isinstance(data.get("terms"), list):
         raise ValueError("invalid approved name snapshot")
     seen = set()
     for term in data["terms"]:

@@ -17,6 +17,7 @@
 - `cn+en` 和 `en` 只用于非英语目标语言。
 - 同一语言表必须有可识别的中文源列、英语列和目标语言列。
 - `cn+en` 允许个别英语为空或仍是中文种子；这些行标为 `missing/chinese_seed`，逐行回退中文。
+- `cn+en` 若有明确机制冲突（如赛季限购写成周限购、参与即领写成获胜才领、受伤基础百分比写成减伤），仅在本行工作包中留空英语参考，在 `conflicting_rows` 单独计数。主源和原表中英不变。大文本抽样校对也须检查冲突行。未知简称、正常短译和未证实的差异不自动排除。
 - `en` 要求所有有效源行都有非空且无中文残留的英语；任何缺失都会在 prepare 阶段中止。
 - 机器只能验证英语列是否可用，不能证明其语义已经人工验收；选择 `en` 本身就是显式质量决策。
 
@@ -28,7 +29,7 @@
 - `translation_source`：模型本行应优先依据的文本。
 - `source_mode`：`cn`、`cn+en` 或 `en`。
 - `reference_en`：可用英语参考。
-- `reference_en_status`：`usable`、`missing`、`chinese_seed` 或 `not_requested`。
+- `reference_en_status`：`usable`、`missing`、`chinese_seed`、`conflict:<规则名>` 或 `not_requested`。
 
 manifest 记录英语覆盖率。严格 AI 审校指纹、翻译缓存、API 唯一文本签名和深校 checkpoint 都包含源模式与英语参考；英语改动后不得复用旧结果。
 

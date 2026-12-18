@@ -38,6 +38,35 @@ def create_reference_workbook(path: Path, *, missing_reference: bool = False) ->
 
 
 class LargeTextMultilingualPackTests(unittest.TestCase):
+    def test_same_cn_is_scoped_and_partial_terms_survive_without_history_override(self):
+        from utils.large_text_multilingual_gate import cache_lint
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old = root / "old"
+            old.mkdir()
+            def save(path, rows):
+                book = Workbook()
+                for row in rows:
+                    book.active.append(row)
+                book.save(path)
+                book.close()
+            save(root / 'terms.xlsx', [['CN', 'EN', 'DE', '用途'], ['装备', 'Equipment', 'Ausrüstung', '名词'],
+                                      ['装备', 'Equip', 'Ausrüsten', '按钮'], ['仓库', 'Storage'], ['宝石', 'Gem', 'Juwel']])
+            save(old / 'old.xlsx', [['CN', 'EN', 'DE'], ['装备', 'Gear', 'Alt'], ['仓库', 'Depot', 'Alt'], ['宝石', 'Stone', 'Alt']])
+            save(root / 'input.xlsx', [['CN', 'EN', 'DE', '文本类型'], ['装备', None, None, '按钮'],
+                                       ['装备', None, None, '名词'], ['装备'], ['仓库'], ['宝石']])
+            pack = prepare_pack(inputs=[root / 'input.xlsx'], term_base=root / 'terms.xlsx',
+                                history_dirs=[old], target_langs=['EN', 'DE'], work_dir=root / 'work')
+            rows = [json.loads(line) for line in pack.items_jsonl.read_text(encoding='utf8').splitlines()]
+            hits = [row['term_hits'][0] for row in rows]
+            self.assertEqual([h['translations'].get('EN') for h in hits], ['Equip', 'Equipment', None, 'Storage', 'Gem'])
+            self.assertEqual(json.loads((root / 'work/seed_memory.json').read_text(encoding='utf8')),
+                             {'宝石': {'EN': 'Gem', 'DE': 'Juwel'}})
+            cache = root / 'cache.jsonl'
+            cache.write_text(json.dumps({**rows[2], 'translations': {'EN': 'Equip', 'DE': 'Ausrüsten'}}), encoding='utf8')
+            self.assertEqual(cache_lint(cache, target_langs=['EN', 'DE'], term_base=root / 'terms.xlsx')['hard_by_type'],
+                             {'term_scope_ambiguous': 2})
+
     def test_declared_character_category_aliases_reach_cache_gate(self) -> None:
         from utils.large_text_multilingual_gate import cache_lint
         from utils.large_text_multilingual_pack import _term_hits
@@ -233,6 +262,50 @@ class LargeTextMultilingualPackTests(unittest.TestCase):
             self.assertEqual(rows[0]["reference_en"], "Flame Strike")
             self.assertEqual(rows[0]["reference_en_status"], "usable")
             self.assertEqual(stats["english_reference_status"]["usable_rows"], 2)
+
+    def test_conflicting_auxiliary_english_is_not_a_seed_or_primary_override(self):
+        from utils.large_text_multilingual_executor import _request_row
+        from utils.large_text_multilingual_gate import pair_integrity_issues, read_jsonl
+        from utils.large_text_multilingual_proofread import _is_high_risk_review_row, _review_row
+        from utils.translation_harness import prepare_translation_harness
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "input.xlsx"
+            wb = Workbook()
+            wb.active.append(["ID", "CN", "EN", "FR"])
+            wb.active.append([1, "玩家受到伤害基础-百分比投放", "Damage Taken Reduction", None])
+            wb.active.append([2, "受到伤害减少", "Damage Taken Reduction", None])
+            wb.active.append([3, "赛季限购：{0}/{1}", "Weekly limit: {0}/{1}", None])
+            wb.active.append([4, "赛季限购：{0}/{1}", "Season: {0}/{1}", None])
+            wb.save(path)
+            wb.close()
+
+            def pack(mode):
+                return prepare_pack(inputs=[path], term_base=None, history_dirs=[], target_langs=["FR"],
+                                    work_dir=root / mode, source_mode=mode)
+
+            v2 = pack("cn+en")
+            ordinary = prepare_translation_harness(input_path=path, lang="fr", output_dir=root / "plain",
+                                                   source_mode="cn+en")
+            for file in [v2.items_jsonl, ordinary.workpack_path]:
+                rows = read_jsonl(file)
+                self.assertEqual([r["reference_en"] for r in rows],
+                                 ["", "Damage Taken Reduction", "", "Season: {0}/{1}"])
+                self.assertEqual(rows[0]["reference_en_status"], "conflict:semantic_damage_stat_changed")
+                self.assertEqual(rows[2]["reference_en_status"], "conflict:semantic_limit_period_changed")
+            for stats in [json.loads(v2.prepare_stats.read_text(encoding="utf8")), ordinary.manifest]:
+                self.assertEqual(stats["english_reference_status"]["conflicting_rows"], 2)
+                self.assertEqual(stats["english_reference_status"]["coverage"], 0.5)
+
+            cn = read_jsonl(v2.items_jsonl)[0]
+            self.assertEqual(_request_row(cn, "k")["reference_en"], "")
+            self.assertTrue(_is_high_risk_review_row(_review_row(cn, "k", ["FR"])))
+            en = read_jsonl(pack("en").items_jsonl)[0]
+            self.assertEqual(en["translation_source"], "Damage Taken Reduction")
+            vi = "Giảm sát thương nhận vào"
+            self.assertFalse(pair_integrity_issues(en, "VI", vi))
+            self.assertIn("semantic_damage_stat_changed", {k for k, _ in pair_integrity_issues(cn, "VI", vi)})
 
     def test_prepare_pack_en_mode_rejects_incomplete_reference(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

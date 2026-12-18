@@ -6,7 +6,71 @@ import json
 from pathlib import Path
 
 from utils.localization_quality_policy import is_spoken_turn, split_purpose
-from utils.localization_tradeoffs import copy_role
+from utils.localization_tradeoffs import COMPACT_ROLES, copy_role
+
+
+_FIELDS = {
+    "locale": {"地区语言", "locale"},
+    "scene": {"场景", "场景id", "scene", "scene_id"},
+    "speaker": {"说话人", "说话角色", "speaker"},
+    "addressee": {"说话对象", "受话人", "addressee"},
+    "screen": {"界面", "界面位置", "screen", "screen_id"},
+    "series": {"系列", "系列名", "series"},
+    "feature": {"功能", "玩法名称", "feature"},
+}
+
+
+def context_columns(headers: list[str]) -> dict[str, int]:
+    result = {}
+    for field, aliases in _FIELDS.items():
+        columns = [i for i, header in enumerate(headers) if header in aliases]
+        if len(columns) == 1:
+            result[field] = columns[0]
+    return result
+
+
+def enrich_context(context, source, columns, values):
+    role = copy_role({"context": context, "cn": source})
+    if role == "story":
+        fields = ("scene", "speaker", "addressee")
+    elif role in COMPACT_ROLES | {"art", "title"}:
+        fields = ("screen", "feature", "series") if role in {"name", "title"} else ("screen", "feature")
+    elif role in {"commerce", "rule", "notice"}:
+        fields = ("feature",)
+    else:
+        fields = ()
+    details = {}
+    for field in (*fields, "locale"):
+        index = columns.get(field)
+        if index is None or index >= len(values) or values[index] is None:
+            continue
+        value = str(values[index]).strip()
+        if value and not value.startswith("="):
+            details[field] = value
+    if not details:
+        return context
+    enriched = {**(context if isinstance(context, dict) else {"type": context}), **details}
+    if is_spoken_turn({"context": context}) and "scene" in details:
+        enriched["type"] = "dialogue"
+    return enriched
+
+
+def add_scene_context(rows: list[dict]) -> None:
+    # Translation sees only immediately adjacent lines in the same explicit scene.
+    for index, row in enumerate(rows):
+        ctx = row["context"]
+        if not isinstance(ctx, dict) or ctx.get("type") != "dialogue" or not ctx.get("scene"):
+            continue
+        for delta, name in ((-1, "previous_turn"), (1, "next_turn")):
+            if not 0 <= index + delta < len(rows):
+                continue
+            adjacent = rows[index + delta]
+            other = adjacent["context"]
+            if (adjacent["source_file"] != row["source_file"] or adjacent["sheet"] != row["sheet"]
+                    or adjacent["row"] != row["row"] + delta or not isinstance(other, dict)
+                    or other.get("type") != "dialogue" or other.get("scene") != ctx["scene"]):
+                continue
+            ctx[name] = {"speaker": other.get("speaker", "unknown"), "text": adjacent["translation_source"]}
 
 
 # The private examples stay local. A model only sees a bounded principle and its counterexample.

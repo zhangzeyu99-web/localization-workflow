@@ -211,10 +211,11 @@ def test_routed_dialogue_needs_evidence_for_the_actual_selection(decision):
     receipt = dict(review_key="r", lang="EN", decision=decision, final=selected)
     with pytest.raises(ValueError, match="semantic evidence"):
         _validate_audit([fix], [receipt])
-    receipt["semantic_check"] = dict(target_text=selected, source_meaning="a warning", final_meaning="a warning",
-                                     meaning_preserved=True, roles_preserved=True, tone_preserved=True)
-    reading = dict(text="Wait!", meaning="a warning", predicate_object="warning", tone="urgent")
-    receipt["independent_target_reading"] = reading
+    from narrative_fixtures import narrative_receipts
+    receipt.update(narrative_receipts(fix, selected))
+    receipt["narrative_check"]["change_reason"] = "Retain the warning."
+    reading = receipt["independent_target_reading"]
+    reading["text"] = "Wait!"
     with pytest.raises(ValueError, match="selected final"):
         _validate_audit([fix], [receipt])
     reading["text"] = selected
@@ -251,6 +252,7 @@ def test_editorial_constraints_reach_all_three_transports_without_contaminating_
             assert limit["policy"] == "soft" and limit["current"] == 3 and limit["budget"] > 3
             assert ("suggested" in limit) == (index == 2)
         assert "No badge word budget" in policy
+        assert ("meaning:, grammar:" in policy) == (index != 0)
         assert delivered[1]["gameplay_facts"]["reward"] == "guaranteed"
         assert "ui_length" in delivered[0]
     assert all("copy_role" not in row for row in review)
