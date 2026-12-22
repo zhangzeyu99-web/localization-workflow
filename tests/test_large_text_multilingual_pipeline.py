@@ -138,6 +138,31 @@ class LargeTextMultilingualPipelineTests(unittest.TestCase):
             self.assertEqual(technical_tokens(translated), technical_tokens(source_text))
             self.assertEqual(json.loads(translated)[1], "EN Chapter I")
             self.assertEqual(result.hard_blockers, 0)
+            report = json.loads(result.retro_metrics.read_text(encoding="utf-8"))["measurement"]
+            self.assertEqual(report["review_coverage"]["independent_cells"], len(LANGS))
+            self.assertEqual(report["review"]["audited_cells"], 2 * len(LANGS))
+
+    def test_basic_has_local_focus_only_and_no_deep_review_claim(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "simple.xlsx"
+            create_source(source, 1, 4)
+            result = run_pipeline(inputs=[source], term_base=None, history_dirs=[],
+                                  target_langs=LANGS, task_dir=root, relay_config=None,
+                                  proofread_mode="basic", translation_client=Translator())
+            manifest = json.loads(result.manifest.read_text(encoding="utf-8"))
+            self.assertEqual(manifest["review_coverage"], dict(requested="basic", level="basic",
+                             target_cells=40, reviewed_cells=0, independent_cells=0))
+            plan = json.loads(Path(manifest["artifacts"]["editorial_focus"]).read_text(encoding="utf-8"))
+            self.assertEqual(plan["spot_checks"], 1)
+            qa = load_workbook(result.delivery_dir / "QA摘要.xlsx", read_only=True)
+            try:
+                metrics = dict(qa.active.values)
+                self.assertEqual(metrics["Review level"], "basic")
+                self.assertEqual(metrics["Independent audit (physical cells)"], 0)
+                self.assertEqual(metrics["Machine checked cells"], 40)
+            finally:
+                qa.close()
 
     def test_pipeline_rejects_input_named_like_qa_summary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -194,6 +219,8 @@ class LargeTextMultilingualPipelineTests(unittest.TestCase):
                 delivered.close()
             manifest = json.loads(result.manifest.read_text(encoding="utf-8"))
             self.assertEqual(manifest["status"], "complete")
+            self.assertEqual(manifest["review_coverage"]["level"], "full_two_pass")
+            self.assertEqual(manifest["review_coverage"]["independent_cells"], 25 * len(LANGS))
             self.assertTrue(all(value in {"done", "skipped"} for value in manifest["phase_status"].values()))
             self.assertTrue(result.retro_metrics.exists())
             from utils.large_text_multilingual_pipeline import resume_pipeline

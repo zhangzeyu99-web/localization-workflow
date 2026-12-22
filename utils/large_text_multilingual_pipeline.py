@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from openpyxl import Workbook
+from utils.editorial_focus import focus_plan, review_coverage
 
 from utils.large_text_multilingual_executor import (
     ExecutionSummary,
@@ -23,7 +24,7 @@ from utils.large_text_multilingual_executor import (
     start_phase,
     translate_manifest,
 )
-from utils.large_text_multilingual_gate import apply_dry_run, cache_lint, readback_gate
+from utils.large_text_multilingual_gate import add_issue, apply_dry_run, cache_lint, readback_gate
 from utils.large_text_multilingual_pack import (
     RETRANSLATE_MARKER_POLICY, PackArtifacts, _load_terms, _term_hits, load_style_hint, prepare_pack,
 )
@@ -76,6 +77,9 @@ def _qa_summary(
     cache_result: dict[str, Any],
     readback_result: dict[str, Any] | None,
     proof_summary: Any,
+    coverage: dict,
+    usage: dict,
+    focus: dict,
 ) -> None:
     workbook = Workbook()
     sheet = workbook.active
@@ -88,16 +92,36 @@ def _qa_summary(
         ("Estimated target cells", source_rows * len(target_langs)),
         ("Cache hard blockers", cache_result.get("hard_blockers", 0)),
         ("Readback hard blockers", (readback_result or {}).get("hard_blockers", "pending")),
-        ("Deep proofreading", "completed" if proof_summary else "not triggered"),
+        ("Review level", coverage["level"]),
+        ("Machine checked cells", cache_result["checked_items"] * len(target_langs)),
+        ("First review (physical cells)", coverage["reviewed_cells"]),
+        ("Independent audit (physical cells)", coverage["independent_cells"]),
+        ("Risk rows (advisory only)", focus["risk_rows"]),
+        ("Spot checks suggested (not reviews)", focus["spot_checks"]),
+        ("Relay requests incl. retries", usage["sent_requests"]),
+        ("Repeated keys (requests)", usage["requests_repeating_any_key"]),
+        ("Rate limited requests", usage["rate_limit_events"]),
+        ("Reported tokens (not cost)", usage["reported_tokens"]),
+        ("Token receipts complete", usage["usage_complete"]),
+        ("In-game UI fit", "not measured"),
         ("Suggested changes", getattr(proof_summary, "suggested_changes", 0)),
         ("Reverted changes", getattr(proof_summary, "reverted_changes", 0)),
         ("Final changed cells", getattr(proof_summary, "changed_cells", 0)),
     ]
     for row in values:
         sheet.append(row)
+    sheet.column_dimensions["A"].width = 43
+    sheet.column_dimensions["B"].width = max(30, len(", ".join(target_langs)) + 4)
     path.parent.mkdir(parents=True, exist_ok=True)
     workbook.save(path)
     workbook.close()
+
+
+def _readback_targets(directory: Path, cache: Path, languages: list[str], task: str, source: str) -> dict:
+    # Review skips blank-source baselines. verify_translation_cache still compares all protected cells.
+    return readback_gate(directory, target_langs=languages,
+                         scope_cache=cache if task == "review" else None,
+                         source_cache=cache if source == "en" else None)
 
 
 def run_pipeline(*, task_dir: Path, api_concurrency: int = 4, retry_failed: bool = False,
@@ -143,8 +167,9 @@ def run_pipeline(*, task_dir: Path, api_concurrency: int = 4, retry_failed: bool
                     directory = Path(accepted['delivery_dir'])
                     languages = kwargs['target_langs']
                     cache = Path(saved_manifest['artifacts'].get('final_cache') or saved_manifest['artifacts']['initial_cache'])
-                    primary = cache if saved_manifest['inputs'].get('source_mode') == 'en' else None
-                    readback = readback_gate(directory, target_langs=languages, source_cache=primary)
+                    saved = saved_manifest["inputs"]
+                    readback = _readback_targets(directory, cache, languages, saved.get("task_mode", "translate"),
+                                                 saved.get("source_mode", "cn"))
                     exact = verify_translation_cache(directory, cache, languages, inputs=kwargs['inputs'])
                     if readback.get('hard_blockers') or exact.get('hard_blockers'):
                         raise ValueError('completed delivery changed or failed readback; inspect before regenerating')
@@ -260,6 +285,7 @@ def _run_pipeline(
     manifest_path = Path(manifest["manifest_path"])
     manifest['execution_backend'] = 'relay'
     manifest['inputs']['task_mode'] = task_mode
+    manifest['inputs']['audit_policy'] = audit_policy
     if style_hint:
         manifest['inputs']['style_hint'] = style_hint
     manifest['subagent_strategy'] = {'enabled': False, 'owner': 'relay_api', 'mode': proofread_mode}
@@ -379,6 +405,8 @@ def _run_pipeline(
 
     initial_lint_path = work_dir / "cache_lint.json"
 
+    focus = {}
+
     def lint_initial() -> dict[str, Any]:
         from utils.semantic_regression import NARRATIVE_REPAIR_HINTS
 
@@ -393,7 +421,11 @@ def _run_pipeline(
             and issue["detail"] in NARRATIVE_REPAIR_HINTS
         ]
         _write_json(initial_lint_path, {**result, **({"deferred_to_full_review": deferred} if deferred else {})})
-        surface = scan_cache_surface(_read_jsonl(translation.cache_jsonl), target_langs)
+        initial_rows = _read_jsonl(translation.cache_jsonl)
+        plan = focus_plan(initial_rows)
+        focus.update(risk_rows=plan["risk_rows"], spot_checks=plan["spot_checks"])
+        _write_json(work_dir / "editorial_focus.json", plan)
+        surface = scan_cache_surface(initial_rows, target_langs)
         _write_json(work_dir / 'initial_surface_precheck.json', surface)
         if result["hard_blockers"] > len(deferred) and task_mode != 'review':
             raise ValueError(f"cache-lint failed with {result['hard_blockers']} hard blockers")
@@ -443,6 +475,19 @@ def _run_pipeline(
 
         lint_result = _run_gate_phase(manifest_path, "final_cache_lint", lint_final)
 
+    from utils.workflow_measurement import measure_run
+    manifest = load_manifest(manifest_path)
+    proof = json.loads(proof_summary.summary_json.read_text(encoding="utf-8")) if proof_summary else {}
+    coverage = review_coverage(proofread_mode, pack.source_rows * len(target_langs), proof,
+                               requested_policy=audit_policy)
+    if coverage["level"] == "unverified":
+        raise ValueError("missing or inconsistent physical review coverage before export")
+    focus_path = work_dir / "editorial_focus.json"
+    manifest["artifacts"]["editorial_focus"] = str(focus_path)
+    manifest["review_coverage"] = coverage
+    save_manifest(manifest)
+    usage = dict.fromkeys(("sent_requests", "requests_repeating_any_key", "rate_limit_events",
+                           "reported_tokens", "usage_complete"), "pending")
     dry_dir = work_dir / "apply_dry_run"
     dry_dir.mkdir(parents=True, exist_ok=True)
 
@@ -481,17 +526,23 @@ def _run_pipeline(
         cache_result=lint_result,
         readback_result=None,
         proof_summary=proof_summary,
+        coverage=coverage, usage=usage, focus=focus,
     )
 
     readback_path = work_dir / "readback_gate.json"
 
     def verify_delivery() -> dict[str, Any]:
-        result = readback_gate(delivery_dir, target_langs=target_langs,
-                               source_cache=final_cache if source_mode == "en" else None)
+        result = _readback_targets(delivery_dir, final_cache, target_langs, task_mode, source_mode)
         exact = verify_translation_cache(delivery_dir, final_cache, target_langs, inputs=inputs)
         result["cache_readback"] = exact
         result["issues"].extend(exact["issues"])
         result["hard_blockers"] += exact["hard_blockers"]
+        if (result.get("checked_target_cells") != coverage["target_cells"]
+                or exact.get("checked_target_cells") != coverage["target_cells"]):
+            add_issue(result["issues"], "review_scope_mismatch", str(delivery_dir), "",
+                      f"Expected {coverage['target_cells']} targets; read back {result.get('checked_target_cells')} "
+                      f"and matched {exact.get('checked_target_cells')} against the final cache")
+            result["hard_blockers"] += 1
         result["hard_by_type"] = dict(
             sorted(Counter(issue["type"] for issue in result["issues"]).items())
         )
@@ -504,16 +555,6 @@ def _run_pipeline(
         return result
 
     readback_result = _run_gate_phase(manifest_path, "readback_gate", verify_delivery)
-    _qa_summary(
-        qa_path,
-        source_rows=pack.source_rows,
-        unique_items=pack.unique_items,
-        target_langs=target_langs,
-        cache_result=lint_result,
-        readback_result=readback_result,
-        proof_summary=proof_summary,
-    )
-
     retro_dir = work_dir / "retro"
     retro_path = retro_dir / "large_text_multilingual_retro_metrics.json"
     manifest = load_manifest(manifest_path)
@@ -524,10 +565,19 @@ def _run_pipeline(
     manifest["status"] = "complete"
     manifest["delivery_dir"] = str(delivery_dir)
     manifest.setdefault("artifacts", {})["retro_metrics"] = str(retro_path)
-    save_manifest(manifest)
-    from utils.workflow_measurement import measure_run
+    measurement = measure_run(manifest)
+    _qa_summary(
+        qa_path,
+        source_rows=pack.source_rows,
+        unique_items=pack.unique_items,
+        target_langs=target_langs,
+        cache_result=lint_result,
+        readback_result=readback_result,
+        proof_summary=proof_summary,
+        coverage=coverage, usage=measurement["relay"], focus=focus,
+    )
     retro = {
-        "measurement": measure_run(manifest),
+        "measurement": measurement,
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "source_rows": pack.source_rows,
         "unique_items": pack.unique_items,
@@ -543,6 +593,7 @@ def _run_pipeline(
         "total_seconds": round(time.perf_counter() - started, 3),
     }
     _write_json(retro_path, retro)
+    save_manifest(manifest)
     return PipelineResult(
         manifest=manifest_path,
         delivery_dir=delivery_dir,

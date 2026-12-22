@@ -12,6 +12,7 @@ import re
 from utils.large_text_multilingual_gate import SUPPORT_WORKBOOK_NAMES, read_jsonl
 from utils.order_assembly import assemble_rows, cell_matrix as _matrix, native_cache
 from utils.relay_runtime import RelayRuntime
+from utils.editorial_focus import review_coverage
 from utils.relay_usage import _journal_event
 
 
@@ -73,6 +74,7 @@ def _relay(path: Path) -> dict:
     for stage in missing_wait_stages:
         stages[stage]["slot_wait_seconds"] = None
     return {"stages": stages, "stage_requests": dict(sends), "sent_requests": send_count if path.exists() else None,
+            "rate_limit_events": runtime.rate_limits if path.exists() else None,
             "total_receipts": dict(totals), "split_receipts": dict(splits),
             "journal_complete": complete, "unresolved_requests": outstanding,
             "matches_recorded_totals": matches,
@@ -104,7 +106,10 @@ def measure_run(manifest: dict, *, settlement: dict | None = None) -> dict:
     root = Path(manifest["work_dir"])
     events = manifest.get("phase_events", [])
     gate = _read(root / "readback_gate.json")
-    summary = _read(root / "deep_proofread" / "proofread_apply_summary.json")
+    mode = manifest.get("inputs", {}).get("proofread_mode", "")
+    summary_path = manifest.get("artifacts", {}).get("proofread_summary")
+    summary = {} if mode == "basic" else _read(
+        Path(summary_path) if summary_path else root / "deep_proofread" / "proofread_apply_summary.json")
     accepted = (manifest.get("status") == "complete" and gate.get("readback_verified") is True
                 and gate.get("hard_blockers") == 0)
     exact = gate.get("cache_readback")
@@ -125,6 +130,10 @@ def measure_run(manifest: dict, *, settlement: dict | None = None) -> dict:
     cells = gate.get("checked_target_cells", 0) if accepted else 0
     if type(cells) is not int or cells <= 0:
         cells = 0
+    proof = summary
+    if mode in {"full", "sampled"} and (not exact or not exact.get("cache_jsonl") or not summary.get("final_cache")
+            or Path(summary["final_cache"]).resolve() != Path(exact["cache_jsonl"]).resolve()):
+        proof = {}
     timings = Counter()
     for event in events:
         if event.get("event") in ("done", "failed") and event.get("seconds") is not None:
@@ -154,6 +163,7 @@ def measure_run(manifest: dict, *, settlement: dict | None = None) -> dict:
         "recorded_phase_seconds_nonadditive": {k: round(v, 3) for k, v in timings.items()},
         "phase_failures": sum(e.get("event") == "failed" for e in events),
         "relay": relay, "settlement": cost,
+        "review_coverage": review_coverage(mode, cells, proof, requested_policy=manifest["inputs"].get("audit_policy")),
         "review": {key: summary.get(key) for key in (
             "reviewed_cells", "audited_cells", "changed_cells", "reverted_changes",
             "audit_auto_accepted_low_risk_cells", "copy_decisions_by_role")},
@@ -248,7 +258,8 @@ def _order_run(path: Path, accepted: datetime, books: set[str], final: dict) -> 
     # A project may explicitly select a reviewed variant over its native export.
     variants = set()
     proof = root / "deep_proofread"
-    applied = _read(proof / "proofread_apply_summary.json").get("final_cache")
+    applied = (None if manifest["inputs"].get("proofread_mode") == "basic"
+               else _read(proof / "proofread_apply_summary.json").get("final_cache"))
     if applied and Path(applied).resolve() != cache and len(hits) < len(native):
         candidate = Path(applied).resolve(strict=True)
         if not candidate.is_relative_to(proof) or candidate.stat().st_mtime >= accepted.timestamp() + 1:
@@ -291,6 +302,7 @@ def measure_publication(path: Path, *, settlement: dict | None = None) -> dict:
     matched, variants = set(), set()
     native, assembly = {}, {}
     sends, repeats, reported = Counter(), 0, []
+    reviews, rate_limits = [], 0
     totals, splits, usage = Counter(), Counter(), {}
     waits, failed = [], 0
     for manifest_path in paths:
@@ -301,6 +313,9 @@ def measure_publication(path: Path, *, settlement: dict | None = None) -> dict:
         scopes.append(result["scope"])
         intervals.append(interval)
         relay = result["relay"]
+        # Rechecks overlap, so their review counts must not be added to the order's cell count.
+        reviews.append({"work_dir": result["scope"]["work_dir"], **result["review_coverage"]})
+        rate_limits += relay["rate_limit_events"]
         sends.update({stage: data["requests"] for stage, data in relay["stages"].items()})
         totals.update(relay["total_receipts"])
         splits.update(relay["split_receipts"])
@@ -341,6 +356,7 @@ def measure_publication(path: Path, *, settlement: dict | None = None) -> dict:
     usage_complete = bool(by_stage) and all(item["total_tokens"] is not None for item in by_stage.values())
     return {
         "basis": "verified_publication", "scope": scope,
+        "review_by_native_run": reviews,
         "repeat_readback_cells": sum(s["readback_cells"] for s in scopes) - len(native),
         **assembly,
         "applied_variant_cells": len(variants - matched),
@@ -348,7 +364,7 @@ def measure_publication(path: Path, *, settlement: dict | None = None) -> dict:
         "outside_native_intervals_seconds": wall - active, "after_last_native_seconds": (accepted - last).total_seconds(),
         "seconds_per_1000": round(wall * 1000 / cells, 3),
         "relay": {"stage_requests": dict(sends), "requests_repeating_any_key": repeats,
-                  "usage_by_stage": by_stage,
+                  "usage_by_stage": by_stage, "rate_limit_events": rate_limits,
                   "tokens_per_1000": round(sum(reported) * 1000 / cells, 3) if usage_complete else None,
                   "failed_requests": failed, "slot_wait_seconds": None if None in waits else round(sum(waits), 3),
                   "repeat_request_fraction": round(repeats / scope["sent_requests"], 6) if scope["sent_requests"] else None,

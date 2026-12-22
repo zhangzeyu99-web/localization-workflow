@@ -5,7 +5,7 @@ import re
 
 from utils.localization_quality_policy import purpose_fields, requires_narrative_review, split_purpose
 from utils.readability_checker import TEXT_TYPE_HEADERS
-from utils.semantic_constraints import gameplay_facts
+from utils.semantic_constraints import gameplay_facts, is_ability_request
 from utils.ui_detector import is_ui_text
 from utils.ui_length_checker import assess_ui_length, visible_text_length
 
@@ -32,6 +32,19 @@ _COUNTER = re.compile(
     r"(?:[：:（）()次\s/／0-9]|\{[\w.]+\}|%[ds]|<@\d+>)*"
 )
 COMPACT_ROLES = frozenset({"badge", "control", "counter", "name"})
+_TAP_PREFIX = re.compile(
+    r"^(?:(?:please\s+)?(?:click|tap)(?: here)? to|(?:cliquez|appuyez|touche)(?: ici)? pour|"
+    r"(?:tippe|klicke)(?: hier)?,? (?:um|zum|zur)|(?:pulsa|toca)(?: aquí)? para|"
+    r"(?:toca|toque|clique)(?: aqui)? para|нажмите(?: здесь)?, чтобы|"
+    r"(?:nhấn|chạm)(?: vào đây)? để|ketuk(?: di sini)? untuk)\b|^แตะ(?:ที่นี่)?เพื่อ", re.I
+)
+
+
+def check_redundancy(role: str, target: str, *, is_ui=False) -> bool:
+    return bool((role in {"control", "badge", "counter"} or (role == "general" and is_ui))
+                and _TAP_PREFIX.match(target.strip()))
+
+
 _GUIDANCE = {
     "badge": "Use the shortest familiar, unambiguous label. A payment bonus must not sound like a fee.",
     "control": "Keep the action or state immediately clear; omit an object only if the screen supplies it.",
@@ -40,9 +53,12 @@ _GUIDANCE = {
     "rule": "Use fewer words, keeping trigger, actor, target, count, effect, exceptions and timing. No badge word budget.",
     "commerce": "Be concise without obscuring eligibility, price, odds, entitlement or exclusions.",
     "story": "Preserve voice, referents, intent and delivery. Keep setups and corrections in their own turns; "
-             "retain the effect, not the literal pun. Keep narration distinct from spoken lines.",
+             "retain the effect, not the literal pun. Keep narration distinct from spoken lines. "
+             "Compare adjacent translations for address, who speaks to whom, time of day and recurring names. "
+             "Preserve requests as requests, not commands. Never assume alternating speakers or invent missing turns.",
     "notice": "Standalone copy: keep dates, actions, consequences and exceptions; remove only filler.",
-    "title": "Keep the distinguishing image or theme. Do not turn a heading into an instruction.",
+    "title": "Keep the distinguishing image or theme. Resolve ambiguous nouns against the supplied scene. "
+             "Do not turn a heading into an instruction.",
     "profile": "Describe the character and their actual role; not a spoken line.",
     "art": "Keep intentional line breaks and the visual hierarchy; no arbitrary character cap.",
 }
@@ -86,7 +102,13 @@ def declared_type(values, columns) -> str:
 
 def role_guidance(roles) -> str:
     used = set(roles)
-    return "".join(f" {role}: {rule}" for role, rule in _GUIDANCE.items() if role in used)
+    guide = "".join(f" {role}: {rule}" for role, rule in _GUIDANCE.items() if role in used)
+    if used & (COMPACT_ROLES | {"title", "rule", "commerce"}):
+        guide += (" For compact UI, titles and rules only, test removing redundant instructions or repeated words "
+                  "even below budget. Keep repetition that conveys voice or timing in dialogue. "
+                  "Prefer the shorter option only if equally clear, natural and distinct. "
+                  "Keep an effective short draft. Never drop a condition, quantity or the actual tap target.")
+    return guide
 
 
 def is_compact_copy(row: dict) -> bool:
@@ -100,9 +122,20 @@ def transport_row(row: dict, stage: str = "", target_langs=()) -> dict:
     role = copy_role(row)
     context, value = purpose_fields(row)
     facts = {} if row.get("source_mode") == "en" else gameplay_facts(row.get("cn") or "")
-    if role == "general" and "copy_role" not in row and not facts:
+    check = ""
+    if stage != "translate":
+        drafts = (row.get("translations") or {}).values() if stage == "review" else (
+            row.get("current") or row.get("translation"), row.get("suggested"))
+        if any(check_redundancy(role, draft, is_ui=row.get("is_ui")) for draft in drafts if isinstance(draft, str)):
+            check = ("Test the action label without the tap instructions. Keep the gesture if it teaches how "
+                     "to act; retain the object, scope and outcome.")
+        elif row.get("source_mode") != "en" and is_ability_request(row.get("cn") or ""):
+            check = "Check request vs ability question in context; do not turn a question into a ban or an order."
+    if role == "general" and "copy_role" not in row and not facts and not check:
         return row
     result = dict(row, copy_role=role)
+    if check:
+        result["editorial_check"] = check
     if facts:
         result["gameplay_facts"] = facts
     head, detail = split_purpose(value)
@@ -181,6 +214,8 @@ def role_payload(payload: dict, stage: str) -> tuple[dict, str]:
     rows = [transport_row(row, stage, payload.get("target_languages") or ()) for row in payload.get(field) or []]
     roles = [row.get("copy_role", "general") for row in rows]
     guide = role_guidance(roles)
+    if any(row.get("editorial_check") for row in rows):
+        guide += " editorial_check asks for a comparison, not a mandatory rewrite. Keep a good draft."
     if any(purpose_fields(row)[0].get("editorial_hint") for row in rows):
         guide += (" editorial_hint is a local, language-specific comparison, not an answer, terminology "
                   "or an exemption. Test the exception first; preserve an effective human draft.")
@@ -226,16 +261,16 @@ def validate_new_expansion(row: dict, response: dict, phase: str) -> None:
     if not before or not after or before == after or not is_compact_copy(row):
         return
     reason = str(response.get("reason") or "").strip()
+    detail = re.sub(r"^(?:meaning|grammar|term|format)[:：]\s*", "", reason, flags=re.I)
+    vague = not re.search(r"[^\W_]", detail) or re.fullmatch(
+        r"(?:(?:for |sounds? |more )?(?:ok|better|clearer|clarity|style|(?:more )?natural|literal completeness|"
+        r"uniformity|polish|shorter|fewer words|brevity|conciseness|consistency)(?: for (?:the )?ui)?|"
+        r"润色|更自然|风格|统一风格|更短|更简洁)[.!。]?", detail, re.I)
     if change_kind(before, after) != "expanded":
-        # Only new decisions, not cached receipts. Do not promote a style vote to a defect.
-        if re.fullmatch(r"(?:for )?(?:style|polish|uniformity|shorter|fewer words|润色|风格|统一风格|更短)[.!。]?",
-                        reason, re.I):
+        # ACCEPT repeats a previously justified shorter draft, not a fresh edit.
+        if vague and response.get("decision") != "ACCEPT":
             raise ValueError("Keep a good short target or state the concrete defect or reading benefit.")
         return
-    match = re.fullmatch(r"(?:meaning|grammar|term|format)[:：]\s*(.+)", reason, re.I)
-    if not match or not re.search(r"[^\W_]", match[1]) or re.fullmatch(
-        r"(?:ok|better|clearer|clarity|style|more natural|literal completeness|uniformity|polish|润色|更自然|统一风格)[.!。]?",
-        match[1].strip(), re.I,
-    ):
+    if vague or detail == reason:
         raise ValueError("Longer compact copy: cite the original defect after meaning:, grammar:, term: or "
                          "format:, or preserve the original wording; do not expand for style.")

@@ -30,6 +30,8 @@ py -3 -X utf8 scripts/run_large_text_multilingual_runner.py queue-status --queue
 
 ## 实单计量
 
+原生任务的 `review_coverage` 分开报告申请模式、实际层级、物理目标格、首校格和独立二审格。分单或局部复测可能重叠，整单只逐次列 `review_by_native_run`，不将分单校对格相加当作正式成品覆盖。`relay.rate_limit_events` 是请求日志中的普通限流错误次数，不含额度耗尽；重发次数、限流次数、未返回用量的请求及账单是不同口径。
+
 执行 `py -3 -X utf8 scripts/run_large_text_multilingual_runner.py measure --manifest <原任务清单>` 只读原目录，按完整请求日志汇总跨续跑的发送、重复键、等待、失败及已返回用量。并发阶段时长不能相加；`native_wall_seconds_including_interruptions` 包含原生任务暂停，不含正式发布过程。多任务交叉执行时，整单从实际开始算到正式成品读回；验收格按最终业务位置和语种去重，定点复审只增加时间和用量。
 
 单批次正式合并后，执行 `py -3 -X utf8 scripts/run_large_text_multilingual_runner.py measure --publication <批次工作目录>/publication.json`。仅读已有回执和成品，不启动 Excel 或调用模型，不签发验收凭证。

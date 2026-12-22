@@ -32,6 +32,7 @@ from utils.large_text_multilingual_executor import (
 )
 from utils.large_text_multilingual_runner import load_manifest
 from utils.language_config import SUPPORTED_TRANSLATION_LANGUAGES
+from utils.editorial_focus import action_risk, focus_reasons
 from utils.localization_quality_policy import (
     is_spoken_turn, purpose_fields, requires_name_semantic_check, requires_narrative_review, source_context, split_purpose,
 )
@@ -82,6 +83,24 @@ class ProofreadSummary:
 
 
 _LEGACY_SCENE = re.compile(r"^dialogue:\s*spoken game line in scene ([\w.-]+),\s", re.I)
+_NUMBERED_SCENE = re.compile(r"\.\s+([a-z]+\d+[a-z]+)\s+[^|\n]+\. Neighbors only, not to translate: (.+)$", re.I)
+
+
+def _numbered_turn(row, kind):
+    """Accept an explicit scene and signed neighbour list, never a key prefix alone."""
+    match = _NUMBERED_SCENE.search(kind)
+    if not match or not is_spoken_turn(row):
+        return None
+    sequence = re.fullmatch(re.escape(match[1]) + r"(\d+)", str(row.get("id") or ""))
+    if not sequence:
+        return None
+    turns = {}
+    for part in match[2].split(" | "):
+        marker, _, text = part.partition(": ")
+        if marker in turns or not re.fullmatch(r"[+-][1-9]\d*", marker) or not text:
+            return None
+        turns[marker] = text
+    return match[1], int(sequence[1]), turns
 
 
 def _turn_agrees(context, direction, other):
@@ -95,16 +114,24 @@ def _attach_dialogue_evidence(rows: list[dict[str, Any]]) -> list[dict[str, Any]
     groups = {}
     contexts = {}
     spoken = set()
+    numbered = {}
     for index, row in enumerate(rows):
         context, kind = purpose_fields(row)
         legacy = _LEGACY_SCENE.match(kind)
         scene = context.get("scene") or (legacy and legacy[1])
+        if "neighbors only, not to translate:" in kind.lower() and is_spoken_turn(row):
+            turn = _numbered_turn(row, kind)
+            if not turn or (scene and str(scene) != turn[0]):
+                continue
+            numbered[index] = turn
+            scene = turn[0]
         if not scene or not requires_narrative_review(row) or should_use_template(row):
             continue
         contexts[index] = context
         if is_spoken_turn(row) and (not legacy or legacy[1] == scene):
             spoken.add(index)
-        key = (str(row.get("source_file") or ""), str(row.get("sheet") or ""), str(scene), not context.get("scene"))
+        key = (str(row.get("source_file") or ""), str(row.get("sheet") or ""), str(scene),
+               index in numbered or not context.get("scene"))
         groups.setdefault(key, []).append(index)
     result = [dict(row) for row in rows]
     for (file, sheet, scene, legacy), indices in groups.items():
@@ -113,6 +140,14 @@ def _attach_dialogue_evidence(rows: list[dict[str, Any]]) -> list[dict[str, Any]
         neighbors = {}
         for left, right in zip(indices, indices[1:]):
             a, b = rows[left].get("row"), rows[right].get("row")
+            if left in numbered or right in numbered:
+                if left not in numbered or right not in numbered:
+                    continue
+                _, seq, previous = numbered[left]
+                _, following, current = numbered[right]
+                if (following != seq + 1 or previous.get("+1") != rows[right].get("cn")
+                        or current.get("-1") != rows[left].get("cn")):
+                    continue
             if (file and sheet and left in spoken and right in spoken and type(a) is int and type(b) is int
                     and b == a + 1 and positions[a] == positions[b] == 1
                     and _turn_agrees(contexts[left], "next_turn", rows[right])
@@ -121,6 +156,8 @@ def _attach_dialogue_evidence(rows: list[dict[str, Any]]) -> list[dict[str, Any]
                 neighbors.setdefault(right, {})["before"] = left
         for position, index in enumerate(indices):
             adjacent = neighbors.get(index, {})
+            if index in numbered and not adjacent:
+                continue
             if legacy:
                 selected = sorted([index, *adjacent.values()], key=lambda i: rows[i].get("row") or 0)
             else:
@@ -136,7 +173,7 @@ def _attach_dialogue_evidence(rows: list[dict[str, Any]]) -> list[dict[str, Any]
                 turns.append(turn)
             result[index]["dialogue_evidence"] = {
                 **({"adjacent": {side: selected.index(i) for side, i in adjacent.items()}} if adjacent else {}),
-                "scene": scene, "complete_scene": len(selected) == len(indices),
+                "scene": scene, "complete_scene": not legacy and len(selected) == len(indices),
                 "speaker": context.get("speaker", "unknown"),
                 "addressee": context.get("addressee", "unknown"),
                 "turns": turns,
@@ -266,27 +303,13 @@ def _review_row(row: dict[str, Any], review_key: str, target_langs: list[str]) -
 
 
 def _is_high_risk_review_row(row: dict[str, object]) -> bool:
-    source = str(row.get("translation_source") or row.get("cn") or "")
-    explicit = row.get("risk_flags") or []
-    if isinstance(explicit, str):
-        explicit = [explicit]
-    return bool(
-        len(source) > 300
-        or len(row.get("protected_tokens") or []) >= 3
-        or len(row.get("term_hits") or []) >= 3
-        or explicit
-        or any(purpose_fields(row)[0].get(k) for k in ("editorial_hint", "screen_evidence"))
-        or str(row.get("reference_en_status") or "").startswith("conflict:")
-        or row.get('name_semantic_check_required')
-        or row.get('narrative_review_required')
-        or (row.get("source_mode") != "en" and gameplay_facts(source))
-        or copy_role(row) in {"rule", "commerce", "counter", "notice"}
-    )
+    return bool(focus_reasons(row))
 
 
 def _select_sampled_rows(rows: list[dict[str, object]]) -> list[dict[str, object]]:
-    high_risk = [row for row in rows if _is_high_risk_review_row(row)]
-    low_risk = [row for row in rows if not _is_high_risk_review_row(row)]
+    high_risk, low_risk = [], []
+    for row in rows:
+        (high_risk if _is_high_risk_review_row(row) else low_risk).append(row)
     sample_count = max(1, (len(low_risk) + 9) // 10) if low_risk else 0
     sampled_low = sorted(low_risk, key=lambda row: str(row["review_key"]))[:sample_count]
     selected = {str(row["review_key"]) for row in [*high_risk, *sampled_low]}
@@ -302,6 +325,12 @@ def _preserves_protected_tokens(before: str, after: str, tokens: object) -> bool
     normalized = protected_tokens({'cn': before, 'tokens': tokens})
     return protected_token_counts(before, normalized) == protected_token_counts(
         after, normalized, reference=before)
+
+
+def _validate_selected_tokens(row: dict, selected: str) -> None:
+    source = str(row.get("cn") or row.get("translation_source") or "")
+    if source and not _preserves_protected_tokens(source, selected, row.get("protected_tokens") or []):
+        raise ValueError("selected text must preserve the source placeholders and literal formatting tokens")
 
 
 def _batch_checkpoint(path: Path, version: str, rows: list[dict[str, Any]]) -> Path:
@@ -533,6 +562,7 @@ def _validate_suggestions(
         integrity = json_structure_issues(source, suggested)
         if integrity:
             raise ValueError(f"review suggestion JSON integrity failed: {integrity}")
+        _validate_selected_tokens(trusted, suggested)
         validate_review_length(trusted, row["lang"], current, suggested)
         validate_gameplay(trusted, row["lang"], suggested)
         validated.append(
@@ -592,6 +622,7 @@ def _validate_audit(
         integrity = json_structure_issues(source, selected)
         if integrity:
             raise ValueError(f"audit {decision} JSON integrity failed: {integrity}")
+        _validate_selected_tokens(fix, selected)
         validate_review_length(fix, row["lang"], current, selected)
         if fix.get('status') == 'KEEP' and decision == 'REVERT':
             raise ValueError('A KEEP audit must ACCEPT the current target or REVISE it; REVERT is unresolved')
@@ -622,8 +653,6 @@ def _validate_audit(
             )):
                 raise ValueError("dialogue semantic evidence missing or contradicts accepted change")
         if fix.get('name_semantic_check_required'):
-            if not _preserves_protected_tokens(str(fix.get('cn') or ''), selected, fix.get('protected_tokens')):
-                raise ValueError('name final must preserve protected tokens; cannot restore an unaudited target')
             if not isinstance(check, dict) or check.get('target_text') != selected or any(
                 not isinstance(check.get(field), str) or not check[field].strip()
                 for field in ('source_meaning', 'final_meaning')
@@ -779,10 +808,6 @@ def _validate_narrative_selection(fix: dict, row: dict, selected: str, decision:
 
 VALID_AUDIT_POLICIES = ("all", "risk_tiered")
 _NUMERIC_OR_SYMBOL_RISK_RE = re.compile(r"(?:\d|%|％|\{[^{}]*\}|<[^>]+>)")
-_ACTION_RISK_RE = re.compile(
-    r"收起|展开|打开|关闭|开启|禁用|启用|隐藏|显示|取消|删除|领取|丢弃|卸下|解除|购买|出售|"
-    r"消耗|撤回|请勿|不要|禁止|无法|不能|不可|不允许|仅限|除外"
-)
 _NARRATIVE_CONTEXT_RE = re.compile(
     r"(?<![a-z])(?:dialogue|story|narration|narrative|cutscene|scene|announcement)(?![a-z])"
     r"|对白|台词|剧情|旁白|心声|公告", re.I
@@ -832,7 +857,7 @@ def _requires_independent_audit(
         return True, "numeric_or_markup"
     if _has_narrative_context(context):
         return True, "narrative_or_announcement"
-    if _ACTION_RISK_RE.search(source) or re.search(r'限购|参与即|参加即|击杀后|胜利后', source):
+    if action_risk(source):
         return True, "action_or_negation"
     if gameplay_facts(source) or copy_role(fix) in {"rule", "commerce", "counter", "notice"}:
         return True, "gameplay_or_entitlement"
@@ -840,6 +865,8 @@ def _requires_independent_audit(
         separator in text for separator in ("\n", "\r", r"\n") for text in (source, current)
     ):
         return True, "long_or_multiline"
+    if focus_reasons(fix):
+        return True, "editorial_focus"
     rate = max(0.0, min(1.0, float(low_risk_sample_rate)))
     if rate > 0.0:
         bucket = hashlib.sha256(f"{review_key}:{fix.get('lang', '')}".encode("utf-8")).digest()[0] / 256.0
@@ -873,7 +900,8 @@ def run_deep_proofread(
         _review_row(row, signature, target_langs)
         for signature, row in representatives.items()
     ]
-    if str(manifest.get("inputs", {}).get("proofread_mode") or "full") == "sampled":
+    sampled = manifest.get("inputs", {}).get("proofread_mode") == "sampled"
+    if sampled:
         source_review_rows = _select_sampled_rows(source_review_rows)
     selected_signatures = [str(row["review_key"]) for row in source_review_rows]
     review_rows: list[dict[str, object]] = []
@@ -1081,7 +1109,7 @@ def run_deep_proofread(
             lang_api_fixes: list[dict[str, Any]] = []
             lang_auto_low = 0
             lang_sampled_low = 0
-            if audit_policy == "risk_tiered":
+            if audit_policy == "risk_tiered" and not sampled:
                 for fix in lang_fixes:
                     needs_api, tier = _requires_independent_audit(
                         fix, low_risk_sample_rate=low_risk_audit_sample_rate
@@ -1105,7 +1133,8 @@ def run_deep_proofread(
                         )
             else:
                 lang_api_fixes = list(lang_fixes)
-                lang_tiers["all_full_audit"] = len(lang_fixes)
+                # A sample is already a reduction. Never sample the selected KEEP cells again.
+                lang_tiers["all_selected_sample" if sampled else "all_full_audit"] = len(lang_fixes)
 
             lang_cache_keys = {(row['review_key'], row['lang']): _audit_item_key(row) for row in lang_api_fixes}
             lang_reusable_audits = _load_audit_item_checkpoints(audit_checkpoint_dir, lang_api_fixes, indexed=audit_index)
@@ -1425,26 +1454,31 @@ def run_deep_proofread(
         changed_cells = 0
         changed_by_lang: Counter[str] = Counter()
         copy_decisions: dict[str, Counter] = {}
-        protected_reverts = []
         term_candidates = []
         output_rows: list[dict[str, Any]] = []
         issues: list[dict[str, Any]] = []
+        reviewed_physical = independent_physical = 0
+        selected_set = set(selected_signatures)
         for row, signature in zip(rows, signatures, strict=True):
             translations = dict(row.get("translations") or {})
             role = copy_role(row)
             row_changed = False
             for lang in target_langs:
+                if signature not in selected_set:
+                    continue
+                reviewed_physical += 1
                 before = str(translations.get(lang) or "")
                 reasons: list[str] = []
                 audit_reasons: list[str] = []
                 if signature in structured_signatures:
                     target_template, slots = structured_cells[(signature, lang)]
+                    independent_physical += int(all(
+                        (f"{signature}:segment:{i}", lang) in independent_keys for i in range(len(slots))
+                    ))
                     values = {slot.slot_key: slot.target for slot in slots}
                     for index, slot in enumerate(slots):
                         review_key = f"{signature}:segment:{index}"
-                        suggestion = suggestions_by_cell.get((review_key, lang))
-                        if suggestion is None:
-                            continue
+                        suggestion = suggestions_by_cell[(review_key, lang)]
                         decision = audit[(review_key, lang)]
                         if decision["decision"] == "REVERT":
                             continue
@@ -1453,18 +1487,17 @@ def run_deep_proofread(
                         audit_reasons.append(decision["reason"])
                     final_text = render_reviewed_target(target_template, slots, values)
                 else:
-                    suggestion = suggestions_by_cell.get((signature, lang))
-                    if suggestion is None:
-                        continue
+                    independent_physical += int((signature, lang) in independent_keys)
+                    suggestion = suggestions_by_cell[(signature, lang)]
                     decision = audit[(signature, lang)]
                     final_text = decision["final"] or suggestion["suggested"]
                     reasons.append(suggestion["reason"])
                     audit_reasons.append(decision["reason"])
-                retained = _preserves_protected_tokens(str(row.get('cn') or before), final_text, row.get("tokens") or [])
-                if not retained:
-                    protected_reverts.append({"key": row.get("key"), "lang": lang})
-                    final_text = before
-                if signature in structured_signatures or not retained:
+                # Never restore a different, unaudited draft after counting the decision.
+                if not _preserves_protected_tokens(str(row.get('cn') or row.get('translation_source') or before),
+                                                   final_text, row.get("tokens") or []):
+                    raise ValueError(f"final token mismatch after assembly: {row.get('key')} {lang}")
+                if signature in structured_signatures:
                     validate_review_length(row, lang, before, final_text)
                     validate_gameplay(row, lang, final_text)
                 kind = change_kind(before, final_text)
@@ -1496,6 +1529,9 @@ def run_deep_proofread(
                     row_changed = True
             changed_rows += int(row_changed)
             output_rows.append({**row, "translations": translations})
+        if (not sampled and reviewed_physical != len(rows) * len(target_langs)) or (
+                (sampled or audit_policy == "all") and independent_physical != reviewed_physical):
+            raise ValueError("incomplete physical cell coverage for requested review policy")
         _write_jsonl(final_cache, output_rows)
         _atomic_write_text(proof_dir / "term_candidates.json", json.dumps({
             "schema": "review-term-candidates-v1", "approved": False, "candidates": term_candidates,
@@ -1521,6 +1557,11 @@ def run_deep_proofread(
             "audit_jsonl": str(audit_path),
             "summary_json": str(summary_path),
             "audit_policy": audit_policy,
+            "proofread_mode": "sampled" if sampled else "full",
+            "reviewed_physical_cells": reviewed_physical,
+            "independent_physical_cells": independent_physical,
+            "scope_physical_cells": len(rows) * len(target_langs),
+            "review_reused_cells": reused_review_cells,
             "audited_cells": len(api_audit_fixes),
             "controller_decided_cells": len(audit),
             "audit_api_cells": len(api_audit_fixes),
@@ -1533,7 +1574,7 @@ def run_deep_proofread(
             "copy_decisions_by_role": copy_decisions,
             "dialogue_effect_cells": sum(bool(row.get("target_neighbors")) for row in api_audit_fixes),
             "term_candidate_count": len(term_candidates),
-            "protected_reverts": protected_reverts,
+            "protected_reverts": [],
             "issues": issues,
         }
         _atomic_write_text(summary_path, json.dumps(payload, ensure_ascii=False, indent=2))

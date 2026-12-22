@@ -15,7 +15,7 @@ import urllib.request
 from collections import Counter
 from utils.relay_runtime import (
     RelayRuntime, ResponseTooLarge, FatalRelayError, RequestBudgetExceeded,
-    IncompletePhase, bounded_results,
+    IncompletePhase, atomic_text as _atomic_write_text, bounded_results,
 )
 from dataclasses import asdict, dataclass
 from datetime import datetime
@@ -60,13 +60,6 @@ class ExecutionSummary:
     batch_count: int
     reused_batches: int
     elapsed_seconds: float
-
-
-def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(text, encoding="utf-8")
-    temporary.replace(path)
 
 
 def _read_json(path: Path) -> dict[str, Any]:

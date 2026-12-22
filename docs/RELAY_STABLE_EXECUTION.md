@@ -21,6 +21,13 @@ its own requests. Keep customer workbooks, credentials, and process artifacts pr
   reduces concurrency. Three consecutive service failures trigger a shared cooldown.
   Authentication, exhausted credit, or invalid settings stop dispatch immediately.
   A continuous 15-minute outage exits with checkpoints, rather than looping forever.
+  A 429 starts a shared hold for this task (default floors 5s, 10s, then the
+  existing 60s cooldown for consecutive failures; longer Retry-After wins).
+  Admit just one pending request after the hold, with no extra probe. Responses
+  sent before the latest 429 cannot clear it. Restore one slot per 20 consecutive
+  successes. A recent hold survives restart and retry-budget reset. This is not
+  a machine-wide lock across unrelated orders. A transient Windows file lock
+  retries only the local checkpoint replacement, never the request.
 - Only explicit request/context limits or output truncation split batches. A normal
   network failure does not split. Bad cells do not cancel healthy batches in the same
   phase; unresolved cells still block completion and delivery.

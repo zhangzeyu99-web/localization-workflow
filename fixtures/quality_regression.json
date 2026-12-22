@@ -2,6 +2,8 @@
   "version": 1,
   "description": "Regression cases distilled from real localization delivery failures.",
   "copy_decision_cases": [
+    {"name":"wordier-not-a-repair","phase":"review","context":"角标","translations":{"EN":"Ult"},"response":{"lang":"EN","suggested":"Ultimate","reason":"meaning: sounds more natural"},"expected":["unjustified_expansion"]},
+    {"name":"shorter-still-specific","phase":"review","context":"按钮","translations":{"EN":"Tap to claim all"},"response":{"lang":"EN","suggested":"Claim all","reason":"Button already implies tapping."},"expected":[]},
     {"name":"badge-keep","phase":"review","context":"角标","translations":{"EN":"Ult"},"response":{"lang":"EN","suggested":"Ult","reason":"ok"},"expected":[]},
     {"name":"badge-verbose","phase":"review","context":"角标","translations":{"EN":"Ult"},"response":{"lang":"EN","suggested":"Ultimate skill","reason":"style"},"expected":["unjustified_expansion"]},
     {"name":"control-restyle","phase":"audit","context":"按钮","current":"Claim","response":{"final":"Claim reward","reason":"meaning: more natural"},"expected":["unjustified_expansion"]},
@@ -10,6 +12,12 @@
     {"name":"intent-restored","phase":"audit","context":"对白","current":"I promise.","response":{"final":"I'll give it a try.","reason":"The speaker only commits to trying."},"expected":[]}
   ],
   "product_contract_cases": [
+    {"name":"claim-scope-lost","cn":"全部领取","lang":"EN","target":"Claim","expected":["semantic_action_condition_missing"]},
+    {"name":"claim-all-compact","cn":"全部领取","lang":"DE","target":"Alle abholen","expected":[]},
+    {"name":"one-without-choice","cn":"必得以下之一","lang":"ES","target":"Elige una de estas cartas","expected":["semantic_reward_selection_changed"]},
+    {"name":"one-with-explicit-choice","cn":"从以下任选一张","lang":"ES","target":"Elige una de estas cartas","expected":[]},
+    {"name":"first-not-every","cn":"打开每日任务的第一个宝箱获得","lang":"FR","target":"Dans chaque coffre de missions quotidiennes","expected":["semantic_action_condition_missing"]},
+    {"name":"first-short-label","cn":"打开每日任务的第一个宝箱获得","lang":"PT","target":"No primeiro baú das tarefas diárias","expected":[]},
     {"name":"base-taken-en-conflict","cn":"玩家受到伤害基础-百分比投放","lang":"EN","target":"Damage Taken Reduction","expected":["semantic_damage_stat_changed"]},
     {"name":"base-taken-vi-conflict","cn":"玩家受到伤害基础-百分比投放","lang":"VI","target":"Giảm sát thương nhận vào","expected":["semantic_damage_stat_changed"]},
     {"name":"base-taken-vi","cn":"玩家受到伤害基础-百分比投放","lang":"VI","target":"+% sát thương nhận vào cơ bản của người chơi","expected":[]},
@@ -140,6 +148,10 @@
     {"name": "roman-entity", "source": "编队2英雄防守基地时攻击力提升", "target": "Formation II heroes gain ATK when defending the base", "lang": "EN", "expected": []},
     {"name": "negation-lost", "source": "无法迁移基地", "target": "Puedes trasladar la base", "lang": "ES", "expected": ["semantic_negation_missing"]},
     {"name": "negation-kept", "source": "无法迁移基地", "target": "No puedes trasladar la base", "lang": "ES", "expected": []},
+    {"name": "ability-request", "source": "能不能再说一次？", "target": "Can you say that again?", "lang": "EN", "expected": []},
+    {"name": "ability-embedded", "source": "要不要看看我能不能找到？", "target": "Queres ver se encontro?", "lang": "PT", "expected": []},
+    {"name": "ability-not-skill", "source": "技能不能使用", "target": "Use the skill", "lang": "EN", "expected": ["semantic_negation_missing"]},
+    {"name": "negative-request", "source": "能不能别动？", "target": "¿Puedes moverte?", "lang": "ES", "expected": ["semantic_negation_missing"]},
     {"name": "enemy-lost", "source": "攻击敌方基地时防御力提升", "target": "A DEF aumenta ao atacar uma base", "lang": "PT", "expected": ["semantic_enemy_scope_missing"]},
     {"name": "attack-stat-not-action", "source": "攻击敌方基地时攻击力提升", "target": "Attack increases when defending an enemy base", "lang": "EN", "expected": ["semantic_action_condition_missing"]},
     {"name": "passive-not-active", "source": "受到敌军进攻时会受伤", "target": "Troops suffer injuries when attacked", "lang": "EN", "expected": []},

@@ -1,0 +1,120 @@
+"""Advisory review routing, not permission to rewrite a target or to call a model."""
+from __future__ import annotations
+
+from collections import Counter
+import re
+
+from utils.localization_quality_policy import purpose_fields, requires_name_semantic_check
+from utils.localization_tradeoffs import check_redundancy, compact_budget, copy_role
+from utils.semantic_constraints import gameplay_facts, has_prohibition, is_ability_request
+from utils.ui_length_checker import assess_ui_length
+
+
+_ACTION_RISK = re.compile(
+    r"收起|展开|打开|关闭|开启|禁用|启用|隐藏|显示|取消|删除|领取|丢弃|卸下|解除|购买|出售|"
+    r"消耗|撤回|请勿|不要|不可|不允许|仅限|除外|限购|参与即|参加即|击杀后|胜利后|"
+    r"放弃|必得|未拥有|每天|每日|首[次箱充]|第一个|达到|达标|解锁|兑换|返还|自动转换|排名奖励|限量|上限|至少|至多"
+)
+_VALUE = re.compile(r"\d+\s*(?:[%％/次点分秒时天周月级个张份枚倍箱轮名]|[:：]\d)|[%％]|\{[^{}]+\}|<[^>]+>")
+
+
+def action_risk(cn: str) -> bool:
+    return bool(_ACTION_RISK.search(cn) or has_prohibition(cn))
+
+
+def focus_reasons(row: dict) -> list[str]:
+    """Use the same source risks in basic triage, sampled review and tiered KEEP audit."""
+    ctx, purpose = purpose_fields(row)
+    role = copy_role(row)
+    cn = str(row.get("cn") or "")
+    primary_en = row.get("source_mode") == "en"
+    source = str(row.get("translation_source") or (primary_en and row.get("reference_en")) or cn)
+    reasons = []
+    if row.get("risk_flags") or row.get("unresolved_issues"):
+        reasons.append("reported_risk")
+    if ctx.get("editorial_hint") or ctx.get("screen_evidence"):
+        reasons.append("screen_evidence")
+    if str(row.get("reference_en_status") or "").startswith("conflict:"):
+        reasons.append("source_conflict")
+    evidence = row.get("dialogue_evidence")
+    if role == "story" or (isinstance(evidence, dict) and any(evidence.values())):
+        reasons.append("scene")
+        if re.search(r"早上|晚上|下午|凌晨|[零一二两三四五六七八九十\d]+点[零一二三四五六七八九十半\d]", source):
+            reasons.append("scene_clock")
+        if re.search(r"我.{0,24}你|你.{0,24}我", cn):
+            reasons.append("address")
+    if role == "title" and (ctx.get("scene") or re.search(r"剧情|章节|\b(?:story|chapter|scene)\b", purpose, re.I)):
+        reasons.append("title_in_context")
+    if row.get("name_semantic_check_required") or requires_name_semantic_check(row):
+        reasons.append("name")
+    if role in {"rule", "commerce", "counter", "notice"} or (not primary_en and gameplay_facts(source)):
+        reasons.append("gameplay")
+    if action_risk(cn) or (primary_en and re.search(
+            r"\b(?:must|cannot|never|only|guaranteed|unless|per day|first|daily|weekly|claim|exchange|purchase)\b",
+            source, re.I)):
+        reasons.append("action_or_condition")
+    if not primary_en and is_ability_request(cn):
+        reasons.append("request_tone")
+    if row.get("protected_tokens") or row.get("tokens") or _VALUE.search(source):
+        reasons.append("quantity_or_format")
+    if len(row.get("term_hits") or []) >= 3:
+        reasons.append("dense_terms")
+    targets = row.get("translations") or {row.get("lang"): row.get("current")}
+    if len(source) > 80 or any(len(str(t or "")) > 180 for t in targets.values()) or any(
+            re.search(r"[\r\n]|\\n", str(t or "")) for t in (source, *targets.values())):
+        reasons.append("long_or_multiline")
+    if role in {"badge", "control", "name", "counter", "title", "general"}:
+        for lang, target in targets.items():
+            if not lang or not target:
+                continue
+            # Untyped legacy rows can raise the existing soft watch, never a new UI constraint.
+            if role == "general" and not primary_en and ":segment:" not in str(row.get("review_key", "")):
+                limit = assess_ui_length(row.get("id"), cn, target, False, lang)
+            else:
+                limit = compact_budget(row, lang, target)
+            if limit and limit.policy != "exempt" and limit.overflow:
+                reasons.append(f"length:{lang}")
+            if check_redundancy(role, target, is_ui=row.get("is_ui")):
+                reasons.append(f"check_redundancy:{lang}")
+    return reasons
+
+
+def focus_plan(rows: list[dict]) -> dict:
+    """A local checklist only. Keep physical coordinates even for duplicated business IDs."""
+    flagged, ordinary = [], []
+    reasons = Counter()
+    for row in rows:
+        item = {key: row[key] for key in ("source_file", "sheet", "row", "id", "key") if key in row}
+        item["reasons"] = focus_reasons(row)
+        reasons.update(item["reasons"])
+        (flagged if item["reasons"] else ordinary).append(item)
+    sample = ordinary[::10]
+    return {"basis": "advisory_only_not_review_evidence", "rows": len(rows),
+            "risk_rows": len(flagged), "spot_checks": len(sample), "by_reason": dict(reasons),
+            "priority": flagged, "sample": sample}
+
+
+def review_coverage(mode: str, cells: int, proof: dict, *, requested_policy: str | None = None) -> dict:
+    """Deduplication and structured slots prevent deriving physical counts from API units."""
+    reviewed = proof.get("reviewed_physical_cells")
+    independent = proof.get("independent_physical_cells")
+    if mode == "basic":
+        reviewed = independent = 0
+        level = "basic"
+    elif (mode not in {"full", "sampled"} or type(cells) is not int or cells <= 0
+          or proof.get("proofread_mode") != mode or proof.get("protected_reverts")
+          or type(proof.get("scope_physical_cells")) is not int or proof["scope_physical_cells"] != cells
+          or type(reviewed) is not int
+          or type(independent) is not int or not 0 <= independent <= reviewed <= cells
+          or not reviewed or (mode == "full" and reviewed != cells)
+          or proof.get("audit_policy") not in {"all", "risk_tiered"}
+          or (requested_policy is not None and proof["audit_policy"] != requested_policy)
+          or ((mode == "sampled" or proof["audit_policy"] == "all") and independent != reviewed)):
+        reviewed = independent = None
+        level = "unverified"
+    elif mode == "sampled":
+        level = "sampled"
+    else:
+        level = "full_two_pass" if independent == cells else "full_review_tiered_audit"
+    return {"requested": mode, "level": level, "target_cells": cells,
+            "reviewed_cells": reviewed, "independent_cells": independent}

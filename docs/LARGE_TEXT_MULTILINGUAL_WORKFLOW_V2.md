@@ -2,13 +2,19 @@
 
 ## 审校、计量与实物验收
 
+- 基础校对不额外安排 API 首校或独立二审。原生初检生成 `editorial_focus.json`，普通校对报告另列「复核建议」。按原位置复核机制、目标与条件、对白回应、标题、同名区别和短文本长度，低风险行每十条建议看一条。建议不等于错误、实际抽检或改译许可；用途缺失只沿用短文本软提醒，不猜按钮宽度。实际有证据才改，保留合适短译。
+- 只有获准抽检才选择 `sampled`。按唯一审校输入覆盖全部风险项、普通项按稳定签名取 10% 向上取整；选中的全部独立二审，不再二次抽样。明显以剧情为主的任务，抽检不一定省时。深校用 `full` + `all`。实际审校覆盖按原行和语种计算，复用的相同输入映回原格，结构化文本所有槽审完才算一格；请求、槽位、建议行数不能充当覆盖数。旧任务缺证据只报未核实，不能靠重跑补账。
+- 对带有场景号及正负邻句标记的对白，还需同文件、同页、同场、行号和业务序号连续、两端引文逐字互证，才附相邻译稿。缺口两侧不连接；不把上下文片段当完整场景，不猜说话人。对照时间、称谓、请求语气和人名；俄语姓名标签保持定名，句中正常变格不因字面不同就替换。
+- 翻校取舍看玩家读完会怎么做。按钮已说明点击，可把 `Tap to claim all` 缩成 `Claim all`，不能缩成 `Claim`。若手势本身是教程内容就保留。首箱不等于每箱，必得之一不等于自选，放弃会失去机会的说明不能只剩“放弃？”。审校中的 `editorial_check` 引导比较，不强改短译，不把语境不明的疑问直接改成指令，也不向盲读泄露原文。
+
 - 先识别文本类型；没有时可从主表已有的 `用途/文案用途/usage/copy_role` 读取已知用途，不能据此触发重译。单一周期计数可按源文识别，未知用途不猜屏幕尺寸。中转翻译、首校、独立二审在传输副本中按需附带 `copy_role` 和对应要求，目标语盲读不加源文提示。
 - 兼容已知类型后接半角或全角冒号、竖线的场景说明；例如 `dialogue: scene 8` 在请求中拆成 `text_type` 与 `type_detail`，原始绑定保留。正文对白、旁白走叙事校对；简介、章节标题、提到对白的按钮不据场景词误分。显式场景以同文件同页为界。
 - 紧凑 UI 和明确的界面标题在初译前按语种传 `ui_length`，有稿时再量可见字符；首校 KEEP、二审 ACCEPT、REVERT、REVISE 均核最终选文。保留软提示和既有豁免，模板分槽还原整格再验。短译不随意改长，不能靠截字或插换行过关。章节标题、剧情、玩法说明不套按钮预算。
 - 计数、限购、玩法、付费非必要时少写几个词。中文主源命中明确句式才附 `gameplay_facts`；区分限购周期错误与缺失、参与与获胜、必得与概率、单选与全得、兑换方向、失去机会与扣除物品。“新卡”不足以证明“未拥有”时列 `semantic_card_eligibility_unverified`，核实或保留限定，不自动替换。未覆盖的语言、复杂条件及多义缩写仍需逐句审校，规则没命中不代表合格。
 - 场景说明不触发重译；类型中明确的“不重译”优先。对白二审的盲读依据须对应最终选文。额外命中的对白可能增加审校量。
 - 首校建议和二审最终选择分别与当前译文比。角标、控件、计数、紧凑界面标题或名称变长，新增回执的 reason 用 `meaning:`、`grammar:`、`term:` 或 `format:` 开头并说明所修缺陷，例如 `meaning: restored the season reset period`。纯风格扩写不采纳；即使 ACCEPT 了较长的建议也须说明必要性。校验未通过只反馈对应格；不因理由格式更新重跑已验缓存。前缀不是语义正确的证明。独立二审写入断点前按当前源模式复核语义约束。
-- `deep_proofread/proofread_apply_summary.json` 的 `copy_decisions_by_role` 按实际汇总单元统计 unchanged、shortened、expanded、revised（等长改动），`protected_reverts` 单列结构保护退回。可见文本长度不是像素宽度；不能将此汇总当作物理行覆盖、真实屏幕验收或二审调用量。
+- `deep_proofread/proofread_apply_summary.json` 的 `copy_decisions_by_role` 按实际汇总单元统计 unchanged、shortened、expanded、revised（等长改动）。可见文本长度不是像素宽度；不能将此汇总当作物理行覆盖、真实屏幕验收或二审调用量。
+- 结构保护在首校和二审选文落盘前检查；还原整格后不一致则停止，不静默换回未审原稿。旧回执的 `protected_reverts` 非空、缺审校模式或策略不得认定为已核实。恢复须核对最终缓存、审校范围、目标语、交付目录和读回证据；若缓存晚于校对、检查或读回，先核验变化。已有稿模式按实际入审范围核对目标格，跳过的空源行仍按非目标内容逐格比对。
 - 明确用途可区分同名不同义的精确术语；未分清的冲突语种按 `term_scope_ambiguous` 阻断，不套历史译文。一个语种缺值不丢掉其它语种的有效证据。
 - 普通全量审校按已完成批次接续独立二审，共享并发和预算；结构化文本保留完整语境，分层抽检仍按完整分组决策。ACCEPT 可省略 final，若回传必须逐字相等；REVERT 取原译，改字用 REVISE。旧缓存逐格复核，异常格不沿用。
 - `status` 的 relay 顶层是本轮；`task_stage_totals` 按本任务请求日志累计。request_seconds 为各次请求耗时之和，slot_wait_seconds 为已记录的请求槽等待之和（旧日志未记录等待）；并发重叠不等于墙钟耗时。usage 仅统计返回值，usage_unknown_or_pending 含无回执、失败或未结束请求，均不折算实际账单。
@@ -164,16 +170,16 @@ API 返回截断等异常如果已通过缓存补齐继续完成，不得让 man
 ```powershell
 python scripts\run_large_text_multilingual_runner.py reconcile `
   --manifest "<task>\_work\large_text_multilingual\large_text_multilingual_manifest.json" `
-  --final-cache "<task>\_work\large_text_multilingual\final_cache.jsonl" `
+  --final-cache "<task>\_work\large_text_multilingual\deep_proofread\final_cache.jsonl" `
   --final-cache-lint "<task>\_work\large_text_multilingual\final_cache_lint.json" `
-  --proofread-summary "<task>\_work\large_text_multilingual\proofread_summary.json" `
+  --proofread-summary "<task>\_work\large_text_multilingual\deep_proofread\proofread_apply_summary.json" `
   --apply-dry-run "<task>\_work\large_text_multilingual\apply_dry_run.json" `
-  --readback-gate "<task>\_work\large_text_multilingual\final_readback_gate.json" `
+  --readback-gate "<task>\_work\large_text_multilingual\readback_gate.json" `
   --delivery-dir "<task>\交付目录" `
   --reason "provider response truncated"
 ```
 
-命令会保留原失败状态和原因，登记验证证据，生成 `recovery_retro.json`，再把关键阶段收口为 `done`。任一门禁未通过时拒绝收口。
+命令会保留原失败状态和原因，登记验证证据，生成 `recovery_retro.json`，再把关键阶段收口为 `done`。深校和抽检需核对首校、独立二审覆盖、二审策略、目标语种与同一最终缓存的逐格读回；缺证据或仅有旧的审校行数时拒绝收口。此步骤不代替 Excel 普通模式验收。
 
 ## 飞书长表离线优先
 

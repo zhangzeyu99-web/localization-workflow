@@ -19,7 +19,7 @@ def test_resume_measurement_distinguishes_elapsed_rework_and_provider_settlement
         cache_readback=dict(checked_target_cells=200, hard_blockers=0,
                             target_languages=["FR"], cache_matches_delivery=True))), encoding="utf8")
     sent = dict(stage="audit", event="send", keys=["k"])
-    events = [sent, dict(event="error", stage="audit", elapsed=3),
+    events = [sent, dict(event="error", stage="audit", category="rate_limit", elapsed=3),
               dict(event="reset_exhausted", keys=["k"]), dict(sent, slot_wait=1),
               dict(event="result", stage="audit", usage=dict(total_tokens=100), elapsed=4)]
     journal = tmp_path / "relay_requests.jsonl"
@@ -29,6 +29,7 @@ def test_resume_measurement_distinguishes_elapsed_rework_and_provider_settlement
     assert result["settlement"] is None and not result["relay"]["usage_complete"]
     assert result["relay"]["reported_tokens"] == 100
     assert result["relay"]["repeat_request_fraction"] == 0.5
+    assert result["relay"]["rate_limit_events"] == 1
     assert result["relay"]["stages"]["audit"]["slot_wait_seconds"] is None
     receipt = dict(basis="provider_settlement", currency="USD", receipt_id="r-1",
                    amount="1.23", scope=result["scope"])
@@ -177,6 +178,9 @@ def test_measure_publication_counts_compact_rechecks_once_but_charges_both_runs(
     assert main(["measure", "--publication", str(path)]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["scope"]["readback_cells"] == 2 and result["repeat_readback_cells"] == 1
+    assert result["relay"]["rate_limit_events"] == 0
+    assert sorted(item["target_cells"] for item in result["review_by_native_run"]) == [1, 2]
+    assert all(item["level"] == "unverified" for item in result["review_by_native_run"])
     assert result["scope"]["sent_requests"] == 2 and result["relay"]["reported_tokens"] == 240
     assert result["relay"]["tokens_per_1000"] == 120000
     assert result["relay"]["usage_by_stage"] == {

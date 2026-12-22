@@ -284,6 +284,7 @@ def workflow_status(manifest: dict[str, Any]) -> dict[str, Any]:
         "status": manifest.get("status"),
         "next_phase": delivery['current_phase'],
         "api_model": (manifest.get("api_strategy") or {}).get("model", ""),
+        "review_coverage": manifest.get("review_coverage"),
         "subagent_mode": (manifest.get("subagent_strategy") or {}).get("mode", "not_triggered"),
         "subagent_enabled": (manifest.get("subagent_strategy") or {}).get("enabled", False),
         "delivery": delivery,
@@ -432,10 +433,28 @@ def finalize_recovered_manifest(
         raise ValueError("readback gate is not verified")
     if not delivery_dir.is_dir() or not any(path.is_file() for path in delivery_dir.iterdir()):
         raise ValueError("delivery directory is missing or empty")
-    if proofread_mode in {"sampled", "full"} and (
-        proofread_summary is None or not read_json(proofread_summary)
-    ):
-        raise ValueError("proofread summary is required for deep proofreading recovery")
+    from utils.editorial_focus import review_coverage
+
+    proof = read_json(proofread_summary) if proofread_mode != "basic" and proofread_summary else {}
+    languages = manifest["inputs"]["target_languages"]
+    preflight = manifest["preflight"]
+    cells = (preflight.get("source_rows") or preflight["unique_items"]) * len(languages)
+    coverage = review_coverage(proofread_mode, cells, proof,
+                               requested_policy=manifest["inputs"].get("audit_policy", "all"))
+    if proofread_mode != "basic":
+        bound = readback.get("cache_readback") or {}
+        if (coverage["level"] == "unverified" or proofread_summary is None
+                or Path(readback.get("delivery_dir") or "").resolve() != delivery_dir.resolve()
+                or final_cache.stat().st_mtime_ns > min(proofread_summary.stat().st_mtime_ns,
+                                                       final_cache_lint.stat().st_mtime_ns,
+                                                       readback_gate.stat().st_mtime_ns)
+                or readback.get("checked_target_cells") != cells or bound.get("checked_target_cells") != cells
+                or bound.get("target_languages") != languages or readback.get("target_languages") != languages
+                or bound.get("cache_matches_delivery") is not True or bound.get("hard_blockers") != 0
+                or Path(proof.get("final_cache") or "").resolve() != final_cache.resolve()
+                or Path(bound.get("cache_jsonl") or "").resolve() != final_cache.resolve()):
+            raise ValueError("proofread summary and readback must cover the requested scope and same final cache")
+    manifest["review_coverage"] = coverage
 
     completed_at = datetime.now().isoformat(timespec="seconds")
     recovery_retro = Path(manifest["work_dir"]) / "recovery_retro.json"

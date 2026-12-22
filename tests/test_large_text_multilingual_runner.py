@@ -98,8 +98,7 @@ class LargeTextMultilingualRunnerTests(unittest.TestCase):
             delivery.mkdir()
             (delivery / "result.xlsx").write_bytes(b"xlsx")
 
-            updated = runner.finalize_recovered_manifest(
-                manifest_path,
+            inputs = dict(
                 final_cache=final_cache,
                 final_cache_lint=lint,
                 proofread_summary=proof,
@@ -108,7 +107,28 @@ class LargeTextMultilingualRunnerTests(unittest.TestCase):
                 delivery_dir=delivery,
                 reason="provider response truncated",
             )
-
+            bound = dict(checked_target_cells=1, target_languages=["EN"], cache_matches_delivery=True,
+                         cache_jsonl=str(final_cache), hard_blockers=0)
+            gate = dict(hard_blockers=0, readback_verified=True, checked_target_cells=1,
+                        target_languages=["EN"], delivery_dir=str(delivery), cache_readback=bound)
+            readback.write_text(json.dumps(gate), encoding="utf-8")
+            valid = dict(scope_physical_cells=1, reviewed_physical_cells=1, independent_physical_cells=1,
+                         final_cache=str(final_cache), audit_policy="all", proofread_mode="full")
+            for invalid in ({"reviewed_rows": 1}, dict(valid, independent_physical_cells=0),
+                            dict(valid, proofread_mode="sampled"), dict(valid, protected_reverts=[{"key": "1"}]),
+                            {k: v for k, v in valid.items() if k != "proofread_mode"},
+                            dict(valid, final_cache=str(items)), dict(valid, audit_policy="risk_tiered")):
+                proof.write_text(json.dumps(invalid), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "proofread summary"):
+                    runner.finalize_recovered_manifest(manifest_path, **inputs)
+                self.assertEqual(runner.load_manifest(manifest_path)["status"], "api_translate_failed")
+            proof.write_text(json.dumps(valid), encoding="utf-8")
+            readback.write_text(json.dumps(dict(gate, delivery_dir=str(delivery.parent))), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "proofread summary"):
+                runner.finalize_recovered_manifest(manifest_path, **inputs)
+            readback.write_text(json.dumps(gate), encoding="utf-8")
+            updated = runner.finalize_recovered_manifest(manifest_path, **inputs)
+            self.assertEqual(updated["review_coverage"]["level"], "full_two_pass")
             self.assertEqual(updated["status"], "complete")
             self.assertTrue(
                 all(value in {"done", "skipped"} for value in updated["phase_status"].values())

@@ -290,6 +290,8 @@ def _review_roles(rows: list[dict]) -> tuple[list[str], str]:
             evidence.update(text_type=ctx.get("text_type"), type_detail=ctx["type_detail"])
         if wire.get("gameplay_facts"):
             evidence["gameplay_facts"] = wire["gameplay_facts"]
+        if wire.get("editorial_check"):
+            evidence["editorial_check"] = wire["editorial_check"]
         if evidence:
             role += " " + json.dumps(evidence, ensure_ascii=False).replace("|", r"\u007c")
         labels.append(role)

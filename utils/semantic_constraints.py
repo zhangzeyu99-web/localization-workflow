@@ -102,6 +102,31 @@ _REVERSED_TRADE = {
     'es': r'(?:una|la) carta (?:que te falt[ae]|faltante) por', 'pt': r'(?:uma|a) carta (?:que te falt[ae]|em falta) por',
 }
 
+# Only unambiguous contradictions for an explicitly scoped source. Do not
+# require one canonical translation for a valid abbreviation or paraphrase.
+_CHOOSE_REWARD = {
+    'en': r'(?:choose|pick|select) (?:one|any|your|a card)',
+    'de': r'(?:wähle|wähl|wählen sie|such dir) (?:eine\w*|dein\w*|1)',
+    'fr': r"(?:choisis|choisissez|choisir) (?:une?|l['’]un\w*|ta|votre|1)",
+    'es': r'(?:elige|escoge|selecciona) (?:un[ao]?|tu|1)',
+    'pt': r'(?:escolhe|escolha|seleciona|selecione) (?:um[ao]?|a tua|1)',
+}
+_EVERY_CHEST = {
+    'en': r'(?:each|every|all) (?:daily (?:quest |mission |task )?)?chests?',
+    'de': r'jed(?:e|er|en) truhe|alle[n]? truhen',
+    'fr': r'chaque coffre|tous les coffres',
+    'es': r'cada cofre|todos los cofres',
+    'pt': r'cada (?:baú|cofre)|todos os (?:baús|cofres)',
+}
+_CLAIM_BARE = {
+    'en': 'claim|collect', 'de': 'abholen|einsammeln', 'fr': 'récupérer|recevoir|collecter',
+    'es': 'reclamar|recoger|recibir', 'pt': 'recolher|receber|resgatar|reivindicar', 'ru': 'забрать|получить',
+}
+_QUIT_BARE = {
+    'en': 'give up|quit|abandon', 'de': 'aufgeben|abbrechen', 'fr': 'abandonner|quitter',
+    'es': 'abandonar|rendirse|salir', 'pt': 'desistir|abandonar|sair', 'ru': 'сдаться|выйти',
+}
+
 
 def gameplay_facts(source: str) -> dict[str, str]:
     """Describe only propositions anchored in the current source, never a reference or a note."""
@@ -112,6 +137,14 @@ def _visible_facts(src: str) -> dict[str, str]:
     src = re.sub(r'%[sd]', ' ', src).strip()
     if cap := _CAP.fullmatch(src):
         return {'purchase_period': cap[1]}
+    if re.fullmatch(r'(?:全部领取|领取全部)[!！]?', src):
+        return {'claim': 'all, not a single claim'}
+    if re.search(r'每日任务的?(?:第[一1]个|首个)宝箱', src) and not re.search(r'不|除外|以外|每个|所有', src):
+        return {'chest': 'the first daily-task chest; not every chest or the first task'}
+    if re.fullmatch(r'完成收集目标(?:即可|可|后)?获得排名奖励[！!。]?', src):
+        return {'eligibility_goal': 'meet the collection goal for ranking rewards; collecting alone is insufficient'}
+    if rank := re.fullmatch(r'(倒计时结束时[，,]?)?前(\d+)名晋级(?:下一轮)?[！!。]?', src):
+        return {'advance': f'top {rank[2]} advance' + (' when the timer ends' if rank[1] else '')}
     if re.fullmatch(r'参[与加](?:活动|比赛)?即(?:可|能)(?:领取|获得|领奖)(?:奖励)?[!！。]?', src):
         return {'eligibility': 'participation alone; no victory required'}
     if (re.fullmatch(r'(?:必得|必定获得|保证获得)[^，。；！？\n]{1,24}[!！。]?', src)
@@ -121,6 +154,8 @@ def _visible_facts(src: str) -> dict[str, str]:
             reward['ownership'] = 'not owned; new alone is not sufficient evidence'
         elif '以下之一' in src:
             reward['selection'] = 'one of the following, not all'
+            if re.fullmatch(r'(?:必得|必定获得|保证获得)以下之一[!！。:：]?', src):
+                reward['agency'] = 'no player choice stated; do not add one'
         elif '此新卡' in src:
             reward['card'] = 'this specific new card'
         return reward
@@ -137,6 +172,15 @@ def _reward_issue(facts: dict, dst: str, lang: str) -> tuple[str, str] | None:
     def matches(patterns):
         return lang in patterns and re.search(rf'\b(?:{patterns[lang]})\b', dst, re.I)
 
+    if 'claim' in facts and lang in _CLAIM_BARE and re.fullmatch(rf'(?:{_CLAIM_BARE[lang]})[!.]?', dst, re.I):
+        return 'semantic_action_condition_missing', 'Claim all lost its scope; a bare claim may mean one item'
+    if 'loss' in facts and lang in _QUIT_BARE and re.fullmatch(rf'(?:{_QUIT_BARE[lang]})\s*[?!.]?', dst, re.I):
+        return 'semantic_action_condition_missing', 'A bare quit prompt loses the consequence: missing the opportunity'
+    if 'chest' in facts and matches(_EVERY_CHEST) and not re.search(
+            r'\b(?:not|never|nicht|pas|no|não|first|erste[nmrs]?|premi(?:er|èr)\w*|primer\w*|primeir\w*)\b', dst, re.I):
+        return 'semantic_action_condition_missing', 'First daily-task chest changed to every chest'
+    if 'agency' in facts and (choice := matches(_CHOOSE_REWARD)) and choice.start() == 0:
+        return 'semantic_reward_selection_changed', 'A guaranteed reward does not imply player choice'
     if 'eligibility' in facts and lang in _WIN_REQUIRED:
         for clause in re.split(r'[.!?;,:]+', dst):
             if (re.search(rf'\b(?:{_WIN_REQUIRED[lang]})\b', clause.strip(), re.I)
@@ -227,6 +271,19 @@ def _misordered_gear_count(src: str, dst: str, lang: str) -> bool:
     return bool(re.search(rf'{count}[^%]*{tier}[^%]*{quality}', dst, re.I))
 
 
+_ABILITY = re.compile(r'(^|[我你他她它您谁们]|看看|试试)能不能(?!不|别)')
+
+
+def is_ability_request(source: str) -> bool:
+    return bool(_ABILITY.search(source))
+
+
+def has_prohibition(source: str) -> bool:
+    # A-not-A asks about ability. Restrict the left boundary: 技能不能使用 is a prohibition.
+    clause = _ABILITY.sub(r'\1能', source)
+    return bool(re.search(r'无法|不能|^不可|禁止', clause))
+
+
 def semantic_constraint_issues(source: str, target: str, lang: str, *, primary_en: str = "") -> list[tuple[str, str]]:
     lang = lang.lower().replace('_', '-').split('-')[0]
     src, dst = visible_text(source), visible_text(target)
@@ -285,7 +342,7 @@ def semantic_constraint_issues(source: str, target: str, lang: str, *, primary_e
         re.fullmatch(source_pattern, src.strip()) and re.fullmatch(target_pattern, dst.strip(), re.I)
         for source_pattern, target_pattern in RESTRICTION_EQUIVALENTS[lang]
     )
-    if len(src) <= 55 and not restriction_equivalent and not re.search(r'[，,；;。\n]', src) and re.search(r'无法|不能|^不可|禁止', src):
+    if len(src) <= 55 and not restriction_equivalent and not re.search(r'[，,；;。\n]', src) and has_prohibition(src):
         also_cannot = (lang == 'es' and re.search(r'也(?:不能|无法|不可)', src)
                        and re.match(r'^[^.!?;\n]*?\btampoco\s+(?:pued[eo]s?|pueden|podemos|podéis)\b', dst, re.I))
         if not also_cannot and not re.search(NEGATION[lang], dst, re.I):

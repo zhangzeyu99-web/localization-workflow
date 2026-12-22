@@ -19,7 +19,7 @@ from utils.large_text_multilingual_pipeline import run_pipeline, resume_pipeline
 from utils.large_text_multilingual_proofread import _pid_is_running
 from utils.relay_runtime import (
     FatalRelayError, IncompletePhase, RelayRuntime, RequestBudgetExceeded,
-    ResponseTooLarge, bounded_results, classify_error, concurrency, task_lock,
+    ResponseTooLarge, atomic_json, bounded_results, classify_error, concurrency, task_lock,
 )
 
 
@@ -126,6 +126,67 @@ def test_rate_limit_and_auth_are_not_split_or_unbounded(tmp_path):
     with pytest.raises(FatalRelayError):
         runner.request("relay", "audit", payload('new'), send)
     assert runner.requests == before
+
+
+def test_progress_replace_retries_only_local_windows_conflicts(tmp_path, monkeypatch):
+    path = tmp_path / "progress.json"
+    atomic_json(path, {"count": 1})
+    replace = Path.replace
+    attempts = []
+    def busy(staged, destination):
+        attempts.append(staged)
+        if len(attempts) == 2:
+            return replace(staged, destination)
+        exc = PermissionError("file busy")
+        exc.winerror = 5
+        raise exc
+    monkeypatch.setattr(Path, "replace", busy)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    atomic_json(path, {"count": 2})
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    with pytest.raises(PermissionError):
+        atomic_json(path, {"count": 3})
+    assert len(attempts) == 7 and attempts[2] != attempts[0]
+    assert json.loads(path.read_text(encoding="utf-8")) == {"count": 2}
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_backpressure_is_shared_and_survives_budget_reset(tmp_path, monkeypatch):
+    now = [100.]
+    monkeypatch.setattr(time, 'time', lambda: now[0])
+    def start():
+        return RelayRuntime(tmp_path, clock=lambda: now[0], jitter=lambda: 0,
+                            retry_failed=True, max_attempts=1)
+    def reject(after):
+        raise urllib.error.HTTPError("url", 429, "rate", {"Retry-After": str(after)}, io.BytesIO(b'{}'))
+    for stage, delay, after in [('translate', 5, 0), ('review', 10, 0), ('audit', 60, 0), ('audit', 95, 95)]:
+        runner = start()
+        with pytest.raises(RuntimeError, match='429'):
+            runner.request("m", stage, payload(), lambda: reject(after))
+        now[0] += 1
+        restored = start()
+        assert restored.progress()['cooldown_remaining_seconds'] == delay - 1
+        assert restored.progress()['single_flight_recovery']
+        now[0] += delay
+    restored.request("m", "translate", payload("different"), lambda: ("ok", {}))
+    assert not restored.progress()['single_flight_recovery']
+    assert start().progress()['rate_limit_events'] == 4
+    assert restored.effective_limit == 1
+    for i in range(19):
+        restored.request("m", "audit", payload(str(i)), lambda: ("ok", {}))
+    assert restored.effective_limit == 2
+
+
+def test_inflight_success_cannot_release_newer_throttle():
+    runner = runtime(max_attempts=1)
+    def slow_send():
+        with pytest.raises(RuntimeError, match="429"):
+            def reject():
+                raise urllib.error.HTTPError("url", 429, "rate", {}, io.BytesIO(b'{}'))
+            runner.request('m', 'audit', payload(), reject)
+        return "old success", {}
+    assert runner.request('m', 'translate', payload(), slow_send) == 'old success'
+    assert runner.rate_streak and not runner.success_streak
 
 
 def test_http_classification():
@@ -364,10 +425,19 @@ def test_review_only_end_to_end_and_source_drift(tmp_path):
     output.close()
     summary = json.loads((result.manifest.parent / 'deep_proofread/proofread_apply_summary.json').read_text(encoding='utf-8'))
     assert summary['reviewed_cells'] == 4
+    gate = json.loads((result.manifest.parent / 'readback_gate.json').read_text(encoding='utf-8'))
+    assert gate['checked_target_cells'] == gate['cache_readback']['checked_target_cells'] == 4
+    assert gate['cache_readback']['checked_protected_cells'] >= 2
     assert result.hard_blockers == 0
     second = run_pipeline(**kwargs)
     assert second.delivery_dir == result.delivery_dir
     assert json.loads((result.manifest.parent / 'relay_progress.json').read_text(encoding='utf-8'))['requests'] == 0
+    changed = load_workbook(result.delivery_dir / source.name)
+    changed.active['C3'] = 'out-of-scope edit'
+    changed.save(result.delivery_dir / source.name)
+    changed.close()
+    with pytest.raises(ValueError, match='completed delivery changed'):
+        run_pipeline(**kwargs)
     with source.open('ab') as stream:
         stream.write(b'changed')
     with pytest.raises(ValueError, match='source/terminology changed'):

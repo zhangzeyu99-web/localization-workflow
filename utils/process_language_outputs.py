@@ -13,6 +13,7 @@ import tempfile
 import pandas as pd
 
 from utils.process_language_review import RowId, RowState, _coerce_row_id
+from utils.editorial_focus import focus_plan
 from utils.term_checker import TERM_REVIEW_ISSUE_TYPES
 from utils.xlsx_translation_writeback import cell_text_issues, validate_xlsx
 
@@ -179,13 +180,21 @@ def _build_report_sheets(
     groups: list,
     input_file: str,
     lang: str,
+    ai_reviewed_ids: set[RowId] | None = None,
 ) -> dict[str, pd.DataFrame]:
-    """Build the 4 report sheets as DataFrames."""
+    """Keep editorial leads separate from findings and actual response coverage."""
     total = len(states)
     auto_fixed = sum(1 for s in states.values() if s.fixed_translation != s.translation)
     human_review = sum(1 for s in states.values() if s.needs_human_review)
     no_change = max(0, total - auto_fixed - human_review)
     ui_count = sum(1 for s in states.values() if s.is_ui)
+    reviewed = ai_reviewed_ids or set()
+    focus = focus_plan([
+        dict(id=s.row_id, cn=s.original, text_type=s.text_type or s.name_type, is_ui=s.is_ui,
+             source_mode=s.source_mode, reference_en=s.reference_en,
+             reference_en_status=s.reference_en_status, translations={lang: s.fixed_translation})
+        for s in states.values()
+    ])
 
     # Sheet 1: 总览
     summary_df = pd.DataFrame([
@@ -198,6 +207,10 @@ def _build_report_sheets(
         {'指标': '来源文件', '数值': Path(input_file).name},
         {'指标': '语言', '数值': lang},
         {'指标': '处理时间', '数值': datetime.now().strftime('%Y-%m-%d %H:%M:%S')},
+        {'指标': '普通校对已合并审校回执行数', '数值': len(reviewed.intersection(states))},
+        {'指标': '独立二审', '数值': '未执行（术语复查不计作独立二审）'},
+        {'指标': '重点核对建议行数（非错误）', '数值': focus['risk_rows']},
+        {'指标': '低风险抽查建议行数', '数值': focus['spot_checks']},
     ])
 
     # Sheet 2: 错误模式
@@ -276,11 +289,25 @@ def _build_report_sheets(
         columns=['ID', '原文', '修改前', '修改后', '原因', '是否UI']
     )
 
+    focus_labels = {
+        'scene': '话轮与口吻', 'scene_clock': '场景时间', 'address': '称谓与指代',
+        'title_in_context': '标题与同场含义', 'action_or_condition': '动作与条件',
+        'request_tone': '请求语气', 'gameplay': '玩法和承诺', 'name': '名称',
+        'quantity_or_format': '数量或格式', 'long_or_multiline': '长句或多行', 'dense_terms': '多术语',
+        'source_conflict': '主辅源冲突', 'length': '长度', 'check_redundancy': '能否省去重复提示',
+    }
+    checklist = [
+        {'ID': row['id'], '核对项（不自动修改）': '、'.join(focus_labels.get(reason.split(':')[0], reason)
+                                                  for reason in row['reasons']) or '低风险抽查',
+         '已有普通审校回执': '是' if row['id'] in reviewed else '否'}
+        for row in focus['priority'] + focus['sample']
+    ]
     return {
         '总览': summary_df,
         '错误模式': errors_df,
         '学习笔记': notes_df,
         '详细记录': details_df,
+        '复核建议': pd.DataFrame(checklist, columns=['ID', '核对项（不自动修改）', '已有普通审校回执']),
     }
 
 
@@ -340,7 +367,7 @@ def write_outputs(
     full_df = _build_result_full(df, col_map, states, lang_index)
     review_df = _build_result_review(states, ai_reviewed_ids, ai_corrected_ids)
     term_only_df = _build_term_only_view(states, term_lookup) if term_only_view else None
-    report_sheets = _build_report_sheets(states, groups, input_path, lang)
+    report_sheets = _build_report_sheets(states, groups, input_path, lang, ai_reviewed_ids)
 
     for state in states.values():
         if issues := cell_text_issues(state.fixed_translation):

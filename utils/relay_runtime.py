@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import random
+import tempfile
 import threading
 import time
 import urllib.error
@@ -49,11 +50,29 @@ def concurrency(value: int) -> int:
     return value
 
 
-def atomic_json(path: Path, value: object) -> None:
+def atomic_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
-    temporary.replace(path)
+    stream = tempfile.NamedTemporaryFile(mode="w", dir=path.parent, suffix=".tmp", encoding="utf-8", delete=False)
+    temporary = Path(stream.name)
+    try:
+        with stream:
+            stream.write(text)
+        # A Windows reader can block replace briefly. Retry the checkpoint, not the API call.
+        for delay in (0.02, 0.05, 0.1, 0.2, None):
+            try:
+                temporary.replace(path)
+                return
+            except PermissionError as exc:
+                if delay is None or getattr(exc, "winerror", None) not in (5, 32, 33):
+                    raise
+                time.sleep(delay)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def atomic_json(path: Path, value: object) -> None:
+    atomic_text(path, json.dumps(value, ensure_ascii=False, indent=2))
 
 
 def _retry_after(value: str | None) -> float:
@@ -116,6 +135,7 @@ class RelayRuntime:
         self.condition = threading.Condition()
         self.active = self.peak_active = 0
         self.cooldown_until = 0.0
+        self.rate_limits = self.rate_streak = 0
         self.outage_started: float | None = None
         self.failure_streak = self.success_streak = 0
         self.fatal: FatalRelayError | None = None
@@ -140,12 +160,24 @@ class RelayRuntime:
                 except (ValueError, KeyError):
                     continue
         if self.journal and self.journal.exists():
+            pressure = None
             for line in self.journal.read_text(encoding="utf-8").split('\n'):
                 try:
                     event = json.loads(line)
                 except ValueError:
                     continue  # A process may have stopped during the last append.
                 self.replay_event(event)
+                if "backpressure" in event:
+                    pressure = event["backpressure"]
+            if pressure:
+                # Monotonic timestamps are process-local; only persist the wall-clock deadline.
+                remaining = pressure["until"] - time.time()
+                if remaining > -900:
+                    self.cooldown_until = self.clock() + max(0.0, remaining)
+                    self.effective_limit = min(self.limit, pressure["limit"])
+                    self.rate_streak = pressure["streak"]
+                    self.failure_streak = pressure.get("failures", self.rate_streak)
+                    self.success_streak = pressure["successes"]
             if retry_failed:
                 exhausted = [key for key, count in self.attempts.items() if count >= max_attempts]
                 self._append({"event": "reset_exhausted", "keys": exhausted})
@@ -166,6 +198,8 @@ class RelayRuntime:
         kind, stage = event.get("event"), event.get("stage")
         if not stage or kind not in {"send", "error", "result", "validation"}:
             return
+        if kind == "error" and event.get("category") == "rate_limit":
+            self.rate_limits += 1
         totals = self.stage_totals.setdefault(stage, {
             "requests": 0, "retries": 0, "failed_requests": 0, "validation_failed_cells": 0,
             "request_seconds": 0.0, "slot_wait_seconds": 0.0, "usage": {}, "usage_unknown_or_pending": 0,
@@ -232,6 +266,15 @@ class RelayRuntime:
             self.wire_chars_before += max(0, int(before_chars))
             self.wire_chars_after += max(0, int(after_chars))
 
+    def _backpressure(self) -> dict:
+        if not (self.rate_limits or self.rate_streak):
+            return {}
+        return {"backpressure": {
+            "limit": self.effective_limit, "streak": self.rate_streak,
+            "until": time.time() + max(0, self.cooldown_until - self.clock()),
+            "successes": self.success_streak, "failures": self.failure_streak,
+        }}
+
     def request(self, identity: str, stage: str, payload: dict, send):
         keys = self.keys(identity, stage, payload)
         while True:
@@ -254,9 +297,11 @@ class RelayRuntime:
                                     exhausted.append((str(row.get('request_key', row.get('review_key', ''))), str(lang)))
                         raise RequestBudgetExceeded("request budget exhausted; use explicit retry-failed after diagnosis", exhausted)
                     delay = self.cooldown_until - self.clock()
-                    if self.active < self.effective_limit and delay <= 0:
+                    # After 429, let just one pending request test recovery across all roles.
+                    if self.active < (1 if self.rate_streak else self.effective_limit) and delay <= 0:
                         break
                     self.condition.wait(timeout=min(max(delay, .05), 1.0))
+                rate_epoch = self.rate_limits
                 previous = max(self.attempts.get(key, 0) for key in keys)
                 self._append({"event": "send", "stage": stage, "keys": keys,
                               "slot_wait": round(self.clock() - queued, 3)})
@@ -283,8 +328,6 @@ class RelayRuntime:
                 with self.condition:
                     self.failed_requests += 1
                     self.usage_unknown += 1
-                    self._append({"event": "error", "stage": stage, "category": error.category,
-                                  "elapsed": round(self.clock() - started, 3)})
                     if isinstance(error, FatalRelayError):
                         self.fatal = error
                     elif error.category in {"transient", "rate_limit"}:
@@ -295,9 +338,16 @@ class RelayRuntime:
                         delay = max(error.retry_after, self.backoff_base * (min(30, 2 ** previous) + self.jitter()))
                         if error.category == "rate_limit" or self.failure_streak >= 3:
                             self.effective_limit = max(1, self.effective_limit // 2)
+                        if error.category == "rate_limit":
+                            self.rate_streak += 1
+                            floor = min(self.cooldown_seconds, 5 * 2 ** min(self.rate_streak - 1, 4))
+                            delay = max(delay, floor)
                         if self.failure_streak >= 3:
                             delay = max(delay, self.cooldown_seconds)
                         self.cooldown_until = max(self.cooldown_until, self.clock() + delay)
+                    self._append({"event": "error", "stage": stage, "category": error.category,
+                                  "elapsed": round(self.clock() - started, 3),
+                                  **self._backpressure()})
                 if isinstance(error, FatalRelayError):
                     raise error from exc
                 if previous + 1 >= self.max_attempts:
@@ -306,12 +356,13 @@ class RelayRuntime:
                 continue
             else:
                 with self.condition:
-                    self.failure_streak = 0
-                    self.outage_started = None
-                    self.success_streak += 1
-                    if self.success_streak >= 20:
-                        self.effective_limit = min(self.limit, self.effective_limit + 1)
-                        self.success_streak = 0
+                    if rate_epoch == self.rate_limits:
+                        self.rate_streak = self.failure_streak = 0
+                        self.outage_started = None
+                        self.success_streak += 1
+                        if self.success_streak >= 20:
+                            self.effective_limit = min(self.limit, self.effective_limit + 1)
+                            self.success_streak = 0
                     usage = metadata.get("usage")
                     if isinstance(usage, dict) and usage:
                         for name, value in usage.items():
@@ -321,7 +372,7 @@ class RelayRuntime:
                         self.usage_unknown += 1
                     self._append({"event": "result", "stage": stage,
                                   "elapsed": round(self.clock() - started, 3), "usage": usage,
-                                  "model": metadata.get("model")})
+                                  "model": metadata.get("model"), **self._backpressure()})
                 return result
             finally:
                 with self.condition:
@@ -335,6 +386,8 @@ class RelayRuntime:
         result = {"backend": "relay", "concurrency_limit": self.limit,
                   "pid": os.getpid(), "updated_at": datetime.now(timezone.utc).isoformat(timespec='seconds'),
                   "effective_concurrency": self.effective_limit, "active": self.active,
+                  "rate_limit_events": self.rate_limits, "single_flight_recovery": bool(self.rate_streak),
+                  "cooldown_remaining_seconds": round(max(0, self.cooldown_until - self.clock()), 3),
                   "peak_active": self.peak_active, "requests": self.requests,
                   "stage_requests": dict(sorted(self.stage_requests.items())),
                   "task_stage_totals": {stage: {**data, "usage": dict(data["usage"])}

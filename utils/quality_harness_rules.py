@@ -373,7 +373,7 @@ def _check_person_name_terms(
         if covered:
             matches = _matched_person_name_terms(source, person_name_terms, covered)
     for cn_name, expected in matches:
-        if _contains_expected_person_name(translation, expected, lang=lang):
+        if _contains_expected_person_name(translation, expected, lang=lang, inflect=source.strip() != cn_name):
             continue
         results.append(_issue(
             row_id,
@@ -411,11 +411,33 @@ def _matched_person_name_terms(
     return matches
 
 
-def _contains_expected_person_name(translation: str, expected: str, lang: str = '') -> bool:
+def _contains_expected_person_name(translation: str, expected: str, lang: str = '', *, inflect=True) -> bool:
     expected = str(expected or '').strip()
     if not expected:
         return True
     normalized_lang = normalize_language_code(lang) if lang else ''
+    if normalized_lang == 'ru' and re.fullmatch(r'[А-ЯЁ][а-яё]+', expected):
+        # Only running text can inflect a single given name. A name label stays exact.
+        words = re.findall(r'[\w]+(?:[-‑][\w]+)*', strip_tags_and_vars(translation))
+        if expected in words:
+            return True
+        if not inflect or len(expected) < 4 or len(words) < 2:
+            return False
+        if expected.endswith('а'):
+            stem = expected[:-1]
+            endings = ('е', 'у', 'ой', 'ою', 'и' if expected[-2] in 'гкхжчшщ' else 'ы')
+        elif expected.endswith('ль'):
+            stem = expected[:-1]
+            endings = ('я', 'ю', 'ем', 'е')
+        elif expected[-1] in 'бвгдзклмнпрстфх':
+            stem = expected
+            endings = ('а', 'у', 'ом', 'е')
+        else:
+            return False
+        return (any(re.fullmatch('[А-Яа-яЁё]+', w) for w in words if not w.startswith(stem))
+                and any(stem + ending in words for ending in endings))
+    if normalized_lang == 'ru' and re.search(r'[А-Яа-яЁё]', expected):
+        return bool(re.search(rf'(?<![\w-]){re.escape(expected)}(?![\w-])', str(translation or '')))
     if normalized_lang == 'de':
         if expected[-1].lower() in {'s', 'ß', 'x', 'z'}:
             suffix = r"(?:['’]s|['’])?"

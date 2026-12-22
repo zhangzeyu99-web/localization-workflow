@@ -269,7 +269,9 @@ class LargeTextMultilingualProofreadTests(unittest.TestCase):
             self.assertEqual(summary.reverted_changes,1)
             self.assertEqual(json.loads(summary.final_cache.read_text(encoding='utf-8'))['translations']['RU'],'Я выбирал.')
 
-    def test_controller_reverts_suggestion_that_changes_literal_newline_token(self) -> None:
+    def test_controller_rejects_changed_newline_before_auditing_the_retained_draft(self) -> None:
+        seen = []
+
         class NewlineReviewer:
             checkpoint_identity = "newline-reviewer"
 
@@ -278,9 +280,9 @@ class LargeTextMultilingualProofreadTests(unittest.TestCase):
                     {
                         "review_key": row["review_key"],
                         "lang": target_langs[0],
-                        "status": "FIX",
-                        "suggested": "First line\nSecond line",
-                        "reason": "style",
+                        "status": "KEEP" if row.get("validation_feedback") else "FIX",
+                        "suggested": row["translations"]["EN"] if row.get("validation_feedback") else "First line\nSecond line",
+                        "reason": "ok",
                     }
                     for row in rows
                 ]
@@ -289,6 +291,7 @@ class LargeTextMultilingualProofreadTests(unittest.TestCase):
             checkpoint_identity = "newline-auditor"
 
             def audit_batch(self, suggestions):  # type: ignore[no-untyped-def]
+                seen.extend(row["suggested"] for row in suggestions)
                 return [
                     {
                         "review_key": row["review_key"],
@@ -334,6 +337,7 @@ class LargeTextMultilingualProofreadTests(unittest.TestCase):
 
             output = json.loads(summary.final_cache.read_text(encoding="utf-8"))
             self.assertEqual(output["translations"]["EN"], r"Line one\nLine two")
+            self.assertEqual(seen, [output["translations"]["EN"]])
             self.assertEqual(summary.changed_cells, 0)
 
     def test_controller_keeps_exact_glossary_seed_locked(self) -> None:
@@ -509,10 +513,10 @@ class LargeTextMultilingualProofreadTests(unittest.TestCase):
             rows = [
                 {
                     "key": str(index),
-                    "cn": "高风险" * 151 if index == 0 else f"低风险 {index}",
+                    "cn": "高风险" * 151 if index == 0 else f"低风险 {chr(65 + index)}",
                     "context": "ui",
                     "risk_flags": ["qa_failed_once"] if index == 1 else [],
-                    "translations": {"EN": f"Text {index}"},
+                    "translations": {"EN": f"Text {chr(65 + index)}"},
                 }
                 for index in range(21)
             ]
@@ -540,7 +544,17 @@ class LargeTextMultilingualProofreadTests(unittest.TestCase):
             self.assertEqual(summary.reviewed_rows, 4)
             self.assertEqual(len(reviewer.sources), 4)
             self.assertIn("高风险" * 151, reviewer.sources)
-            self.assertIn("低风险 1", reviewer.sources)
+            self.assertIn("低风险 B", reviewer.sources)
+
+            sampled = run_deep_proofread(
+                Path(manifest["manifest_path"]), initial_cache=initial, reviewer=reviewer,
+                auditor=Auditor(), audit_policy="risk_tiered", low_risk_audit_sample_rate=0,
+            )
+            coverage = json.loads(sampled.summary_json.read_text(encoding="utf-8"))
+            self.assertEqual(coverage["scope_physical_cells"], 21)
+            self.assertEqual(coverage["independent_physical_cells"], 4)
+            self.assertEqual(coverage["audit_auto_accepted_low_risk_cells"], 0)
+            self.assertEqual(len(reviewer.sources), 4)
 
     def test_review_retries_transient_coverage_mismatch(self) -> None:
         class FlakyReviewer(Reviewer):
