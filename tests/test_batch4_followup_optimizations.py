@@ -317,7 +317,7 @@ def test_retranslate_marked_routes_only_source_changed_rows_to_clean_translation
             target_langs=["FR"],
             task_dir=tmp_path / "task_default",
             relay_config=None,
-            proofread_mode="basic",
+            proofread_mode="full",
             task_mode="review",
             source_mode=source_mode,
             translation_client=FakeTranslator(),

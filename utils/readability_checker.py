@@ -282,16 +282,34 @@ def _is_title_case_overuse(original: str, translation: str) -> bool:
     return len(title_words) >= 2 and not lower_words
 
 
-def _sentence_case(text: str) -> str:
-    words = _WORD_PATTERN.findall(text)
-    if not words:
-        return text
+def _sentence_case(text: str, original: str, term_lookup: dict | None) -> str:
+    from utils.quality_harness_terms import term_enforcement_kind
+
+    # Preserve exact, source-bound glossary phrases, not their component
+    # words elsewhere in the sentence or the status message as a whole.
+    names = set()
+    for source, entry in (term_lookup or {}).items():
+        if not isinstance(source, str) or not source or source not in original or not isinstance(entry, dict):
+            continue
+        name = entry.get('primary') or ''
+        if (not isinstance(name, str) or name not in text or _STATUS_OR_ERROR_SOURCE.search(source)
+                or sum(_is_title_word(w) for w in _WORD_PATTERN.findall(name)) < 2
+                or term_enforcement_kind(source, name, entry.get('category') or '') not in {'strong', 'person'}):
+            continue
+        for match in re.finditer(rf'(?<!\w){re.escape(name)}(?!\w)', text):
+            names.update(range(*match.span()))
+    tokens = {i for match in _RUNTIME_PLACEHOLDER.finditer(text) for i in range(*match.span())}
 
     first_word_seen = False
 
     def replace(match: re.Match) -> str:
         nonlocal first_word_seen
         word = match.group(0)
+        if match.start() in tokens:
+            return word
+        if match.start() in names:
+            first_word_seen = True
+            return word
         if word.upper() in ALLOWED_GAME_ABBREVIATIONS or word in _PRESERVE_CASE_WORDS:
             return word
         lowered = word.lower()
@@ -316,6 +334,7 @@ def _find_source_sensitive_clipped_word(original: str, translation: str) -> str:
 
 def check_readability(
     row_id: int, original: str, translation: str, lang: str = 'en', *, text_type: str = '',
+    term_lookup: dict | None = None,
 ) -> list[CheckResult]:
     """Return hard readability issues caused by over-compression.
 
@@ -376,6 +395,9 @@ def check_readability(
         or ('标题' in primary_text_type and not any(word in primary_text_type for word in ('非标题', '正文', '对白')))
     )
     if lang == 'en' and not is_title and _is_title_case_overuse(original, text):
+        suggestion = _sentence_case(text, original, term_lookup)
+        if suggestion == text:
+            return results
         results.append(CheckResult(
             row_id=row_id,
             check_type='title_case_overuse',
@@ -383,7 +405,7 @@ def check_readability(
             message='Title Case overused in status/error style translation',
             original=original,
             translation=translation,
-            auto_fix=_sentence_case(text),
+            auto_fix=suggestion,
             confidence=0.8,
         ))
 

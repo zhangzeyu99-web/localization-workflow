@@ -24,8 +24,11 @@ its own requests. Keep customer workbooks, credentials, and process artifacts pr
   A 429 starts a shared hold for this task (default floors 5s, 10s, then the
   existing 60s cooldown for consecutive failures; longer Retry-After wins).
   Admit just one pending request after the hold, with no extra probe. Responses
-  sent before the latest 429 cannot clear it. Restore one slot per 20 consecutive
-  successes. A recent hold survives restart and retry-budget reset. This is not
+  sent before the latest 429 cannot clear it. Halve once per in-flight cohort
+  while honoring every Retry-After. Restore one slot per 20 consecutive
+  successes, or 8 spanning at least 30s after isolated pressure. Repeated
+  throttling disables early recovery until capacity returns to the configured limit.
+  A recent hold survives restart and retry-budget reset. This is not
   a machine-wide lock across unrelated orders. A transient Windows file lock
   retries only the local checkpoint replacement, never the request.
 - Only explicit request/context limits or output truncation split batches. A normal

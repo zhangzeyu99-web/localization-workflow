@@ -81,6 +81,26 @@ class LargeTextMultilingualGateTests(unittest.TestCase):
         self.assertIn(1, values)
         self.assertIn(100, values)
 
+    def test_decimal_points_and_numbered_sections_do_not_hide_wrong_amounts(self):
+        from utils.large_text_multilingual_gate import pair_integrity_issues
+
+        for lang in ("EN", "IDN"):
+            for cn, good, wrong in [
+                ("每次攻击获得24.6点怒气", "Gain 24.6 Rage.", "Gain 24.5 Rage."),
+                ("1.5点怒气", "1.5 Rage", "5 Rage"),
+                (r"3.活动开始\n4.6个主题日结束", r"3. Start\n4. After 6 days", r"3. Start\n4. After 7 days"),
+                ("3.活动开始\n4.6个主题日结束", "3. Start\n4. After 6 days", "3. Start\n4. After 7 days"),
+                ("1.活动开始\n2.2个宝箱", "1. Start\n2. 2 chests", "1. Start\n2. 9 chests"),
+                (r"1.活动开始\n2.2个宝箱", r"1: Start\n2: 2 chests", r"1: Start\n2: 9 chests"),
+                (r"1.5个宝箱\n2.6个宝箱", r"1. 5 chests\n2. 6 chests", r"1. 6 chests\n2. 5 chests"),
+                ("1.5点怒气\n2.6点怒气", "1.5 Rage\n2.6 Rage", "1.5 Rage\n2.5 Rage"),
+            ]:
+                with self.subTest(cn=cn, lang=lang):
+                    def issues(text):
+                        return {k for k, _ in pair_integrity_issues({"cn": cn}, lang, text)}
+                    self.assertNotIn("number_missing", issues(good))
+                    self.assertIn("number_missing", issues(wrong))
+
     def test_cache_lint_recomputes_term_hits_and_blocks_missing_strict_term(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

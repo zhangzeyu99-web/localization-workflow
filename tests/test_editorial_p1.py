@@ -80,6 +80,7 @@ class ExchangeReplay(OpenAICompatibleClient):
             evidence = narrative_receipts(r)
             assert r["independent_target_reading"]["target_neighbors"] == r["target_neighbors"]
             rows.append(dict(review_key=r["review_key"], lang="EN", decision="ACCEPT", final=r["suggested"],
+                             reason="Matches the exchange.",
                              semantic_check=evidence["semantic_check"], narrative_check=evidence["narrative_check"]))
         return {"rows": rows}
 

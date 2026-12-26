@@ -262,7 +262,7 @@ def _run_ui_length_checks(states: dict[RowId, RowState], lang: str):
             state.review_confidence = issue.confidence
 
 
-def _run_readability_checks(states: dict[RowId, RowState], lang: str):
+def _run_readability_checks(states: dict[RowId, RowState], lang: str, term_lookup: dict | None = None):
     for state in states.values():
         issues = check_readability(
             row_id=state.row_id,
@@ -270,6 +270,7 @@ def _run_readability_checks(states: dict[RowId, RowState], lang: str):
             translation=state.fixed_translation,
             lang=lang,
             text_type=state.text_type or state.name_type,
+            term_lookup=term_lookup,
         )
         if _grows_short_copy(state, state.translation, state.fixed_translation):
             issues.insert(0, CheckResult(
@@ -354,7 +355,7 @@ def rerun_quality_review(
     _run_ui_detection(refreshed)
     _run_ui_length_checks(refreshed, lang)
     _run_name_policy_checks(refreshed, term_lookup or {}, lang)
-    _run_readability_checks(refreshed, lang)
+    _run_readability_checks(refreshed, lang, term_lookup)
     return refreshed, groups
 
 

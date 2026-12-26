@@ -110,6 +110,36 @@ def test_blind_reading_rejects_unbound_model_keys():
         client.audit_batch([suggestion()])
 
 
+@pytest.mark.parametrize("failure", ["blind", "duplicate", "null", "reread", "reason"])
+def test_partial_audit_only_retries_failed_binding(tmp_path, failure):
+    from utils.large_text_multilingual_proofread import _audit_receipt, _retry_validated_cells
+    from utils.relay_runtime import RelayRuntime
+
+    rows = [suggestion("a"), suggestion("b", suggested="Brave Queen")]
+    second = decision("b", text="Brave Queen")
+    client = ScriptedAuditor({
+        "blind": [[reading("a")], [decision("a")], [reading("b")], [second]],
+        "duplicate": [[reading("a"), reading("b"), reading("b")], [decision("a")], [reading("b")], [second]],
+        "null": [[reading("a"), reading("b")], [decision("a"), None], [second]],
+        "reason": [[reading("a"), reading("b")], [decision("a"), dict(second, reason=" ")], [second]],
+        "reread": [[reading("a"), reading("b")],
+                   [decision("a"), decision("b", text="Courageous Queen", action="REVISE")], [], [second]],
+    }[failure])
+    client.runtime = RelayRuntime()
+    client.checkpoint_identity = "mixed-audit"
+    keys = {(k, "EN"): k for k in ("a", "b")}
+    result = _retry_validated_cells(
+        rows, client.audit_batch, _audit_receipt,
+        tmp_path / "batch.jsonl", keys, phase="audit")
+    assert [r["review_key"] for r in result] == ["a", "b"]
+    calls = [(stage, [r["review_key"] for r in body.get("rows", body.get("suggestions"))])
+             for stage, _, body in client.calls]
+    assert calls[0] == ("blind", ["a", "b"])
+    assert calls[1] == ("audit", ["a"] if failure in {"blind", "duplicate"} else ["a", "b"])
+    assert calls[2:] == ([("audit", ["b"])] if failure in {"null", "reason"}
+                         else [("blind", ["b"]), ("audit", ["b"])])
+
+
 def test_changed_text_does_not_reuse_previous_blind_reading_cache():
     from utils.relay_runtime import RelayRuntime
 

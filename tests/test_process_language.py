@@ -121,6 +121,17 @@ class ProcessLanguageUILengthTests(unittest.TestCase):
         self.assertEqual(state.issues[0].check_type, "opaque_abbreviation")
         self.assertEqual(state.review_confidence, 0.95)
 
+    def test_review_and_recheck_keep_bound_name_in_sentence_case_suggestion(self):
+        from process_language import rerun_quality_review
+
+        terms = {'破土计划': {'primary': 'Project Groundbreak', 'variants': []}}
+        states = {1: RowState(1, '破土计划开启条件', 'Project Groundbreak Unlock Requirements')}
+        _run_readability_checks(states, 'en', terms)
+        refreshed, _ = rerun_quality_review(states, term_lookup=terms, lang='en')
+        for stage in (states, refreshed):
+            self.assertEqual([i.auto_fix for i in stage[1].issues if i.check_type == 'title_case_overuse'],
+                             ['Project Groundbreak unlock requirements'])
+
     def test_explicit_title_type_survives_recheck(self):
         from process_language import rerun_quality_review
 

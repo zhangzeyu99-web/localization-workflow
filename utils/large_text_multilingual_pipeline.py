@@ -31,7 +31,7 @@ from utils.large_text_multilingual_pack import (
 from utils.relay_runtime import MAX_API_CONCURRENCY, RelayRuntime, atomic_json, concurrency, task_lock
 from utils.large_text_multilingual_proofread import AuditClient, ReviewClient, run_deep_proofread
 from utils.large_text_residue_repair import repair_cache_residue
-from utils.large_text_multilingual_runner import build_manifest, load_manifest, save_manifest
+from utils.large_text_multilingual_runner import build_manifest, full_review_evidence, load_manifest, save_manifest
 from utils.xlsx_translation_writeback import verify_translation_cache, write_translation_workbooks
 from utils.quality_harness import scan_cache_surface
 
@@ -127,9 +127,16 @@ def _readback_targets(directory: Path, cache: Path, languages: list[str], task: 
 def run_pipeline(*, task_dir: Path, api_concurrency: int = 4, retry_failed: bool = False,
                  style_hint_file: Path | None = None, **kwargs) -> PipelineResult:
     concurrency(api_concurrency)
+    kwargs.setdefault("proofread_mode", "full")
     style_hint_path = Path(style_hint_file).resolve() if style_hint_file is not None else None
     style_hint = load_style_hint(style_hint_path)
     work_dir = task_dir / "_work" / "large_text_multilingual"
+    if kwargs.get("task_mode") == "review" and kwargs["proofread_mode"] == "basic":
+        # Only historical runs with an already established full review can
+        # have basic in run_config and full in the actual manifest.
+        if not ((work_dir / "run_config.json").is_file() and (work_dir / "prepare_stats.json").is_file()
+                and _legacy_mode(work_dir / "large_text_multilingual_manifest.json") == "full"):
+            raise ValueError("review mode requires proofreading; use the ordinary CLI for basic QA")
     with task_lock(work_dir):
         runtime = RelayRuntime(work_dir, limit=api_concurrency, retry_failed=retry_failed)
         config = {key: value for key, value in kwargs.items()
@@ -152,8 +159,11 @@ def run_pipeline(*, task_dir: Path, api_concurrency: int = 4, retry_failed: bool
                 raise ValueError('project style hint changed; use a new task directory, existing checkpoints preserved')
             if previous.get('source_snapshot') != snapshot:
                 raise ValueError('source/terminology changed; use a new task directory, existing checkpoints preserved')
+            legacy_mode = "basic"
+            if "proofread_mode" not in previous["arguments"]:
+                legacy_mode = _legacy_mode(work_dir / "large_text_multilingual_manifest.json")
             for field, default in [('task_mode', 'translate'), ('source_mode', 'cn'),
-                                   ('proofread_mode', 'basic'), ('audit_policy', 'all'),
+                                   ('proofread_mode', legacy_mode), ('audit_policy', 'all'),
                                    ('retranslate_marked', False), ('target_langs', []), ('lqa_scope', None)]:
                 if previous['arguments'].get(field, default) != serializable.get(field, default):
                     raise ValueError(f'task binding changed: {field}; use a new task directory')
@@ -168,6 +178,8 @@ def run_pipeline(*, task_dir: Path, api_concurrency: int = 4, retry_failed: bool
                     languages = kwargs['target_langs']
                     cache = Path(saved_manifest['artifacts'].get('final_cache') or saved_manifest['artifacts']['initial_cache'])
                     saved = saved_manifest["inputs"]
+                    if saved.get("proofread_mode") == "full" and saved.get("audit_policy", "all") == "all":
+                        full_review_evidence(saved_manifest, cache, saved_manifest["review_coverage"]["target_cells"])
                     readback = _readback_targets(directory, cache, languages, saved.get("task_mode", "translate"),
                                                  saved.get("source_mode", "cn"))
                     exact = verify_translation_cache(directory, cache, languages, inputs=kwargs['inputs'])
@@ -187,9 +199,18 @@ def run_pipeline(*, task_dir: Path, api_concurrency: int = 4, retry_failed: bool
             runtime.progress(force=True)
 
 
+def _legacy_mode(manifest_path: Path) -> str:
+    # A historical resume must never silently add a paid review stage.
+    if not manifest_path.is_file():
+        return "basic"
+    return load_manifest(manifest_path).get("inputs", {}).get("proofread_mode", "basic")
+
+
 def resume_pipeline(manifest_path: Path, *, retry_failed: bool = False,
                     api_concurrency: int | None = None) -> PipelineResult:
     config = json.loads((manifest_path.parent / 'run_config.json').read_text(encoding='utf-8'))['arguments']
+    if "proofread_mode" not in config:
+        config["proofread_mode"] = _legacy_mode(manifest_path)
     for name in ('task_dir', 'term_base', 'glossary_receipt', 'relay_config', 'review_relay_config',
                  'audit_relay_config', 'delivery_dir', 'style_hint_file', 'lqa_evidence'):
         if config.get(name) is not None:
@@ -209,7 +230,7 @@ def _run_pipeline(
     target_langs: list[str],
     task_dir: Path,
     relay_config: Path | None,
-    proofread_mode: str,
+    proofread_mode: str = "full",
     translation_client: TranslationClient | None = None,
     reviewer: ReviewClient | None = None,
     auditor: AuditClient | None = None,
@@ -504,6 +525,9 @@ def _run_pipeline(
     focus_path = work_dir / "editorial_focus.json"
     manifest["artifacts"]["editorial_focus"] = str(focus_path)
     manifest["review_coverage"] = coverage
+    if proofread_mode == "full" and audit_policy == "all":
+        manifest.pop("review_evidence", None)
+        manifest["review_evidence"] = full_review_evidence(manifest, final_cache, coverage["target_cells"])
     save_manifest(manifest)
     usage = dict.fromkeys(("sent_requests", "requests_repeating_any_key", "rate_limit_events",
                            "reported_tokens", "usage_complete"), "pending")

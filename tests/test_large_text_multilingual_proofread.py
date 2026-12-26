@@ -81,6 +81,99 @@ class FailingAuditor:
 
 
 class LargeTextMultilingualProofreadTests(unittest.TestCase):
+    def test_repeated_segments_resume_only_their_own_receipts(self) -> None:
+        class ByPosition(Auditor):
+            def audit_batch(self, rows):
+                decisions = super().audit_batch(rows)
+                for item in decisions:
+                    item['reason'] = 'source' if item['review_key'].endswith(':0') else 'target'
+                return decisions
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            initial = root / 'initial.jsonl'
+            write_jsonl(initial, [dict(key='skill', cn='<b>守卫</b><i>守卫</i>',
+                                       translations={'EN': '<b>Guard</b><i>Guard</i>'})])
+            manifest = build_manifest(work_dir=root / 'work', items_jsonl=initial, source_rows_jsonl=None,
+                                      target_langs=['EN'], workbook_count=1, relay_config=None, proofread_mode='full')
+            path = Path(manifest['manifest_path'])
+            first = run_deep_proofread(path, initial_cache=initial, reviewer=Reviewer(), auditor=ByPosition())
+            receipts = first.audit_jsonl.read_bytes()
+            self.assertEqual({json.loads(line)['reason'] for line in receipts.splitlines()}, {'source', 'target'})
+            resumed = run_deep_proofread(path, initial_cache=initial, reviewer=FailingReviewer(),
+                                         auditor=FailingAuditor(), batch_size=1)
+            self.assertEqual(resumed.audit_jsonl.read_bytes(), receipts)
+
+            # If one receipt goes missing, even a perfect text match is not a substitute.
+            for phase in ('review_batches', 'audit_batches'):
+                for checkpoint in (root / 'work' / 'deep_proofread' / phase).rglob('*.jsonl'):
+                    items = [json.loads(line) for line in checkpoint.read_bytes().splitlines()]
+                    write_jsonl(checkpoint, [item for item in items if item['review_key'].endswith(':0')])
+            from unittest.mock import Mock
+            reviewer, auditor = Reviewer(), ByPosition()
+            reviewer.review_batch = Mock(wraps=reviewer.review_batch)
+            auditor.audit_batch = Mock(wraps=auditor.audit_batch)
+            run_deep_proofread(path, initial_cache=initial, reviewer=reviewer, auditor=auditor)
+            for call in (reviewer.review_batch, auditor.audit_batch):
+                call.assert_called_once()
+                self.assertEqual([r['review_key'][-2:] for r in call.call_args.args[0]], [':1'])
+
+    def test_positions_are_independent_and_sibling_languages_are_reusable(self):
+        from unittest.mock import Mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            initial = root / "initial.jsonl"
+            rows = [dict(key=str(i), cn="守卫", translations={"EN": "Guard", "DE": word})
+                    for i, word in enumerate(("Wache", "Wächter"))]
+            rows.append(dict(key="skill", cn="<b>守卫</b><i>守卫</i>",
+                             translations={"EN": "<b>Guard</b><i>Guard</i>", "DE": "<b>Wache</b><i>Wache</i>"}))
+            write_jsonl(initial, rows)
+            manifest = build_manifest(work_dir=root / "work", items_jsonl=initial, source_rows_jsonl=None,
+                                      target_langs=["EN", "DE"], workbook_count=1, relay_config=None)
+            path = Path(manifest["manifest_path"])
+            run_deep_proofread(path, initial_cache=initial, reviewer=Reviewer(), auditor=Auditor())
+            for checkpoint in (path.parent / "deep_proofread" / "audit_batches").rglob("*.jsonl"):
+                items = [json.loads(line) for line in checkpoint.read_bytes().splitlines()]
+                plain = [r for r in items if r["lang"] == "EN" and ":segment:" not in r["review_key"]]
+                if len(plain) == 2:
+                    plain[0].pop("final")
+                    plain[0].pop("reason")
+                    write_jsonl(checkpoint, items)
+            rows[-1]["translations"]["DE"] = "<b>Wache</b><i>Wächter</i>"
+            write_jsonl(initial, rows)
+            reviewer, auditor = Reviewer(), Auditor()
+            reviewer.review_batch = Mock(wraps=reviewer.review_batch)
+            auditor.audit_batch = Mock(wraps=auditor.audit_batch)
+            run_deep_proofread(path, initial_cache=initial, reviewer=reviewer, auditor=auditor)
+            self.assertEqual([c.args[1] for c in reviewer.review_batch.call_args_list], [["DE"]])
+            calls = [(r["lang"], ":segment:" in r["review_key"])
+                     for c in auditor.audit_batch.call_args_list for r in c.args[0]]
+            self.assertCountEqual(calls, [("EN", False), ("DE", True), ("DE", True)])
+
+    def test_segment_audit_requires_exact_context_and_unambiguous_evidence(self) -> None:
+        from utils.large_text_multilingual_proofread import _audit_item_key, _load_audit_item_checkpoints
+        fix = dict(review_key='skill:segment:2', lang='EN', status='KEEP', current='Guard',
+                   suggested='Guard', context={'whole_cell_proposed': ['Guard Guard']})
+        item = dict(review_key=fix['review_key'], cache_key=_audit_item_key(fix), lang='EN',
+                    decision='ACCEPT', final='Guard', reason='correct role')
+        other = 'skill:segment:4'
+        with tempfile.TemporaryDirectory() as tmp:
+            def load(*receipts, current=fix):
+                write_jsonl(Path(tmp) / 'batch.jsonl', list(receipts))
+                return _load_audit_item_checkpoints(Path(tmp), [current])
+
+            self.assertTrue(load(item, item))
+            self.assertFalse(load(item, dict(item, reason='different reason'), item))
+            self.assertFalse(load(item, dict(item, decision='REVISE', final='Watchman')))
+            self.assertFalse(load(item, current=dict(fix, context={'whole_cell_proposed': ['Guard! Guard']})))
+            for invalid in (dict(review_key=other), dict(review_key='other:segment:2'), dict(lang='DE'),
+                            dict(cache_key='stale'), dict(audit_tier='auto_keep_low_risk'),
+                            dict(final=None), dict(reason=''),
+                            dict(independent_target_reading={'review_key': other, 'lang': 'EN'})):
+                with self.subTest(invalid=invalid):
+                    self.assertFalse(load(dict(item, **invalid)))
+
     def test_review_and_audit_retry_only_failed_cells_with_feedback(self) -> None:
         class PartialReviewer(Reviewer):
             checkpoint_identity = 'partial-review'
@@ -1106,7 +1199,7 @@ class LargeTextMultilingualProofreadTests(unittest.TestCase):
             root = Path(tmp)
             initial = root / 'initial.jsonl'
             write_jsonl(initial, [{'key': str(i), 'cn': cn, 'context': 'ui', 'translations': {'EN': en}}
-                                  for i, (cn, en) in enumerate([('奥', 'Ult'), ('返回', 'Back')])])
+                                  for i, (cn, en) in enumerate([('奥', 'Ult'), ('返回', 'Back'), ('开始', 'Start')])])
             manifest = build_manifest(work_dir=root / 'work', items_jsonl=initial, source_rows_jsonl=None,
                                       target_langs=['EN'], workbook_count=1, relay_config=None, proofread_mode='full')
             path = Path(manifest['manifest_path'])
@@ -1117,9 +1210,11 @@ class LargeTextMultilingualProofreadTests(unittest.TestCase):
                     record.pop('cache_key', None)
                     if record['final'] == 'Ult':
                         record['final'] = 'Ultimate skill'
+                    elif record['final'] == 'Start':
+                        record['audit_tier'] = 'auto_keep_low_risk'
                 write_jsonl(checkpoint, records)
             run_deep_proofread(path, initial_cache=initial, reviewer=FailingReviewer(), auditor=CountingAuditor())
-            self.assertEqual(audited, ['Ult'])
+            self.assertCountEqual(audited, ['Ult', 'Start'])
             run_deep_proofread(path, initial_cache=initial, reviewer=FailingReviewer(), auditor=FailingAuditor())
 
     def test_review_rejects_incomplete_suggestion_contract(self) -> None:

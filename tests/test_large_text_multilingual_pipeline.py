@@ -142,6 +142,106 @@ class LargeTextMultilingualPipelineTests(unittest.TestCase):
             self.assertEqual(report["review_coverage"]["independent_cells"], len(LANGS))
             self.assertEqual(report["review"]["audited_cells"], 2 * len(LANGS))
 
+    def test_default_two_pass_blocks_missing_keep_receipt_even_with_complete_counts(self):
+        from unittest.mock import patch
+        from utils.large_text_multilingual_runner import main, verify_excel_delivery, standard_review_status
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "small.xlsx"
+            create_source(source, 1, 2)
+            result = run_pipeline(inputs=[source], term_base=None, history_dirs=[], target_langs=["EN"],
+                                  task_dir=root, relay_config=None, translation_client=Translator(),
+                                  reviewer=Reviewer(), auditor=Auditor())
+            path = result.manifest
+            manifest = json.loads(path.read_text(encoding="utf8"))
+            self.assertEqual(manifest["review_coverage"]["independent_cells"], 2)
+            self.assertFalse(standard_review_status(path)["verified"])
+            with patch("utils.xlsx_layout_probe.verify_excel_values",
+                       lambda files: [{"normal_open": True, "path": str(f.resolve())} for f in files]):
+                verify_excel_delivery(path)
+            self.assertEqual(main(["verify-standard", "--manifest", str(path)]), 0)
+            audit = path.parent / "deep_proofread" / "audit_decisions.jsonl"
+            audit.write_text(audit.read_text(encoding="utf8").splitlines()[0] + "\n", encoding="utf8")
+            self.assertEqual(main(["verify-standard", "--manifest", str(path)]), 1)
+            with self.assertRaisesRegex(ValueError, "evidence"):
+                verify_excel_delivery(path)
+
+    def test_full_review_requires_the_actual_draft_keys_and_audited_text(self):
+        from utils.large_text_multilingual_runner import full_review_evidence
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "small.xlsx"
+            create_source(source, 1, 8)  # Last physical row repeats the first translation.
+            result = run_pipeline(inputs=[source], term_base=None, history_dirs=[], target_langs=["EN"],
+                                  task_dir=root, relay_config=None, translation_client=Translator(),
+                                  reviewer=Reviewer(), auditor=Auditor())
+            manifest = json.loads(result.manifest.read_text(encoding="utf8"))
+            cache = Path(manifest["artifacts"]["final_cache"])
+            summary = Path(manifest["artifacts"]["proofread_summary"])
+            versions = manifest.pop("review_evidence")
+            self.assertEqual(full_review_evidence(manifest, cache, 8), versions)
+            first = cache.parent / "review_suggestions.jsonl"
+            second = cache.parent / "audit_decisions.jsonl"
+            originals = {p: p.read_text(encoding="utf8") for p in (first, second, cache)}
+            original_proof = json.loads(summary.read_text(encoding="utf8"))
+            for case in ("foreign_pair", "changed_keep", "wrong_output", "wrong_revert", "missing_reason"):
+                with self.subTest(case=case):
+                    proof = dict(original_proof)
+                    rows = {p: [json.loads(line) for line in text.splitlines()] for p, text in originals.items()}
+                    key = rows[first][0]["review_key"]
+                    audit = next(r for r in rows[second] if r["review_key"] == key)
+                    if case == "foreign_pair":
+                        rows[first][0]["review_key"] = audit["review_key"] = "unrelated"
+                    elif case == "changed_keep":
+                        rows[first][0]["suggested"] = audit["final"] = "Not the draft"
+                        rows[cache][0]["translations"]["EN"] = "Not the draft"
+                    elif case == "missing_reason":
+                        audit.pop("reason")
+                    elif case == "wrong_revert":
+                        rows[first][0]["status"] = "FIX"
+                        audit.update(decision="REVERT", final="Not the draft")
+                        proof["audited_keep_cells"] -= 1
+                    else:
+                        rows[cache][-1]["translations"]["EN"] = "Not the audited text"
+                    for path, records in rows.items():
+                        path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf8")
+                    summary.write_text(json.dumps(proof), encoding="utf8")
+                    with self.assertRaisesRegex(ValueError, "review evidence|independent audit receipt"):
+                        full_review_evidence(manifest, cache, 8)
+
+    def test_standard_evidence_checks_narrative_receipts_not_just_matching_text(self):
+        from narrative_fixtures import narrative_receipts
+        from utils.large_text_multilingual_proofread import _review_signature
+        from utils.large_text_multilingual_runner import _verify_review_targets
+
+        with tempfile.TemporaryDirectory() as tmp:
+            draft = Path(tmp) / "draft.jsonl"
+            row = {"key": "line", "cn": "等一下！", "context": {"type": "dialogue"},
+                   "translations": {"EN": "Wait!"}}
+            draft.write_text(json.dumps(row) + "\n", encoding="utf8")
+            key = _review_signature(row, ["EN"])
+            fix = dict(row, review_key=key, lang="EN", current="Wait!")
+            audit = dict(decision="ACCEPT", final="Wait!", **narrative_receipts(fix))
+            receipts = {(key, "EN"): ("KEEP", "Wait!", audit)}
+            _verify_review_targets(draft, draft, ["EN"], 1, receipts)
+            for field in ("semantic_check", "independent_target_reading", "narrative_check"):
+                with self.subTest(field=field):
+                    saved = audit.pop(field)
+                    with self.assertRaises(ValueError):
+                        _verify_review_targets(draft, draft, ["EN"], 1, receipts)
+                    audit[field] = saved
+
+    def test_explicit_basic_on_existing_draft_cannot_start_paid_review(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "small.xlsx"
+            create_source(source, 1, 1)
+            with self.assertRaisesRegex(ValueError, "ordinary CLI for basic QA"):
+                run_pipeline(inputs=[source], term_base=None, history_dirs=[], target_langs=["EN"],
+                             task_dir=root, relay_config=None, task_mode="review", proofread_mode="basic")
+
     def test_basic_has_local_focus_only_and_no_deep_review_claim(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -151,6 +251,8 @@ class LargeTextMultilingualPipelineTests(unittest.TestCase):
                                   target_langs=LANGS, task_dir=root, relay_config=None,
                                   proofread_mode="basic", translation_client=Translator())
             manifest = json.loads(result.manifest.read_text(encoding="utf-8"))
+            from utils.large_text_multilingual_runner import standard_review_status
+            self.assertFalse(standard_review_status(result.manifest)["verified"])
             self.assertEqual(manifest["review_coverage"], dict(requested="basic", level="basic",
                              target_cells=40, reviewed_cells=0, independent_cells=0))
             plan = json.loads(Path(manifest["artifacts"]["editorial_focus"]).read_text(encoding="utf-8"))

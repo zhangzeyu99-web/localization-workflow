@@ -127,7 +127,7 @@ class HarnessResult:
 
 
 def check_row(row_id, source: str, translation: str, lang: str = 'en', punctuation_mode: str | None = None,
-              *, text_type: str = '') -> list[CheckResult]:
+              *, text_type: str = '', term_lookup: dict | None = None) -> list[CheckResult]:
     """Run all row-level hard gates used by the harness."""
     results: list[CheckResult] = []
     source = str(source or '')
@@ -146,7 +146,8 @@ def check_row(row_id, source: str, translation: str, lang: str = 'en', punctuati
         if CJK_PATTERN.search(token):
             prose_translation = prose_translation.replace(token, '')
     results.extend(check_chinese_residue(row_id, prose_translation, lang=lang))
-    results.extend(check_readability(row_id, source, translation, lang=lang, text_type=text_type))
+    results.extend(check_readability(row_id, source, translation, lang=lang, text_type=text_type,
+                                     term_lookup=term_lookup))
     results.extend(_check_surface_regressions(row_id, source, translation, lang=lang, punctuation_mode=punctuation_mode))
 
     if any(r.check_type == 'internal_token_leak' for r in results):
@@ -585,10 +586,15 @@ def _looks_like_allowed_runtime_code(token: str, source: str) -> bool:
     return bool(re.fullmatch(r'(?:HP|ATK|DEF|DMG|DPS|PVP|PVE|VIP|FPS|SFX|UI|ID)\d*', token))
 
 
+# An attribute can contain several <@n> slots. Only the outer '>' ends the tag.
+_LEADING_TAG = r'<(?:[^<>]|<@\d+>)+>'
+
+
 def _visible_start(text: str) -> str:
     stripped = str(text)
     token_pattern = re.compile(
-        r'^\s*(?:\\n|\n|<[^>]+>|#\{[^,{}]+,\{[^}]+\}\}|#\{[^,{}]+,[^}]*\}|#L\{[^}]*\}|\{[^}]+\}|##\d+|'
+        rf'^\s*(?:\\n|\n|{_LEADING_TAG}|'
+        r'#\{[^,{}]+,\{[^}]+\}\}|#\{[^,{}]+,[^}]*\}|#L\{[^}]*\}|\{[^}]+\}|##\d+|'
         r'\[(?:/?size(?:=\d+)?|/?color(?:=[^\]]+)?|[A-Za-z]+\d+|\d+)\])+',
         re.IGNORECASE,
     )
@@ -599,6 +605,12 @@ def _visible_start(text: str) -> str:
         stripped = new
     stripped = re.sub(r'^\s*(?:\\n|\n|\d+[\.)]\s*)+', '', stripped)
     return stripped.lstrip()
+
+
+def _signed_counter_tail(text: str) -> str | None:
+    if text.startswith(('+', '-', '−', '＋', '－')) and _starts_with_runtime_payload(text[1:]):
+        return _visible_start(text[1:])
+    return None
 
 
 def _has_leading_lowercase(source: str, translation: str) -> bool:
@@ -620,6 +632,12 @@ def _has_leading_lowercase(source: str, translation: str) -> bool:
     if not WORD_START_PATTERN.search(visible_words):
         return False
     visible = _visible_start(translation)
+    # Signed counters can precede a short unit or a full sentence. Inspect
+    # the actual words after the counter; do not exempt the whole line.
+    tail = _signed_counter_tail(visible)
+    if tail is not None:
+        visible = tail
+        source = _signed_counter_tail(_visible_start(source)) or source
     match = WORD_START_PATTERN.search(visible)
     if not match:
         return False
@@ -632,7 +650,8 @@ def _has_leading_lowercase(source: str, translation: str) -> bool:
 
 def _starts_with_runtime_payload(text: str) -> bool:
     return bool(re.match(
-        r'^\s*(?:<[^>]+>\s*)*(?:##\d+|#\{[^,{}]+,\{[^}]+\}\}|#\{[^,{}]+,[^}]*\}|#L\{[^}]*\}|\{[^}]+\}|\[[A-Za-z]+\d+\])',
+        rf'^\s*(?:{_LEADING_TAG}\s*)*'
+        r'(?:##\d+|#\{[^,{}]+,\{[^}]+\}\}|#\{[^,{}]+,[^}]*\}|#L\{[^}]*\}|\{[^}]+\}|\[[A-Za-z]+\d+\])',
         str(text),
     ))
 

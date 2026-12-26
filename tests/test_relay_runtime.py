@@ -177,6 +177,70 @@ def test_backpressure_is_shared_and_survives_budget_reset(tmp_path, monkeypatch)
     assert restored.effective_limit == 2
 
 
+def test_recovery_uses_stable_time_and_repeated_pressure_stays_conservative(tmp_path):
+    now = [0.]
+    runner = runtime(tmp_path, limit=4, clock=lambda: now[0], max_attempts=1)
+    def limited():
+        raise urllib.error.HTTPError("url", 429, "rate", {"Retry-After": "7"}, io.BytesIO(b"{}"))
+
+    def concurrent_limit():
+        with pytest.raises(RuntimeError, match="429"):
+            runner.request("m", "audit", payload("peer"), limited)
+        limited()
+
+    with pytest.raises(RuntimeError, match="429"):
+        runner.request("m", "translate", payload("first"), limited)
+    assert runner.cooldown_until == 7 and runner.effective_limit == 2
+    now[0] = 7
+    for i in range(8):
+        runner.request("m", "review", payload(str(i)), lambda: ("ok", {}))
+    assert runner.effective_limit == 2
+    now[0] += 31
+    runner.request("m", "audit", payload("slow"), lambda: ("ok", {}))
+    assert runner.effective_limit == 3
+    with pytest.raises(RuntimeError, match="429"):
+        runner.request("m", "review", payload("again"), concurrent_limit)
+    assert runner.effective_limit == 1 and runner.slow_recovery
+    now[0] += 8
+    for i in range(20):
+        now[0] += 5
+        assert runner.effective_limit == 1
+        runner.request("m", "audit", payload(f"post{i}"), lambda: ("ok", {}))
+    assert runner.effective_limit == 2
+
+
+def test_timeouts_and_late_429_share_one_pressure_epoch():
+    now = [0.]
+    runner = runtime(limit=4, clock=lambda: now[0], max_attempts=1)
+
+    def limited():
+        raise urllib.error.HTTPError("url", 429, "rate", {"Retry-After": "7"}, io.BytesIO(b"{}"))
+
+    def timeout():
+        raise TimeoutError("timed out")
+
+    def burst():
+        for i in range(3):
+            with pytest.raises(RuntimeError):
+                runner.request("m", "audit", payload(str(i)), timeout)
+        limited()
+
+    with pytest.raises(RuntimeError, match="429"):
+        runner.request("m", "translate", payload("burst"), burst)
+    assert runner.effective_limit == 2 and runner.cooldown_until == 7
+    for i in range(40):
+        now[0] += 8
+        runner.request("m", "audit", payload(f"ok{i}"), lambda: ("ok", {}))
+    assert runner.effective_limit == 4
+    now[0] += 3600
+    with pytest.raises(RuntimeError, match="429"):
+        runner.request("m", "translate", payload("new"), limited)
+    for i in range(8):
+        now[0] += 8
+        runner.request("m", "audit", payload(f"again{i}"), lambda: ("ok", {}))
+    assert runner.effective_limit == 3 and not runner.slow_recovery
+
+
 def test_inflight_success_cannot_release_newer_throttle():
     runner = runtime(max_attempts=1)
     def slow_send():
@@ -338,6 +402,31 @@ def test_partial_translation_retries_only_failed_language_and_preserves_spacing(
     assert values['a']['EN'] == ' Reward '
     again, reused = _execute_batch(client, rows, ['EN', 'DE'], tmp_path, 3)
     assert reused and again == values and len(client.calls) == 2
+
+
+@pytest.mark.parametrize("stage", ["translate", "review", "audit"])
+def test_mixed_response_retries_only_missing_and_ambiguous_cells(tmp_path, stage):
+    from utils.large_text_multilingual_proofread import _retry_validated_cells
+
+    field = "request_key" if stage == "translate" else "review_key"
+    rows = [{field: str(i), "cn": "Reward", "lang": "EN"} for i in range(120)]
+    calls = []
+    def request(batch, langs=None):
+        keys = [r[field] for r in batch]
+        calls.append(keys)
+        if len(calls) == 1:
+            keys = keys[:-1] + ["118", "orphan"]
+        return [{field: k, "lang": "EN", "translations": {"EN": "Reward"}} for k in keys]
+
+    if stage == "translate":
+        client = type("Client", (), {"translate_batch": staticmethod(request)})()
+        values, _ = _execute_batch(client, rows, ["EN"], tmp_path, 3)
+        assert len(values) == 120
+    else:
+        result = _retry_validated_cells(rows, request, lambda req, out: out, tmp_path / "batch.jsonl",
+                                        {(row[field], "EN"): row[field] for row in rows}, phase=stage)
+        assert len(result) == 120
+    assert list(map(len, calls)) == [120, 2] and calls[1] == ["118", "119"]
 
 
 def test_success_is_retained_after_partial_exhaustion(tmp_path):

@@ -145,6 +145,7 @@ def test_legacy_saved_run_without_style_hint_remains_compatible(tmp_path):
     config_path = directory / "run_config.json"
     config_path.write_text(json.dumps({"arguments": {"task_dir": str(tmp_path)}, "source_snapshot": []}),
                            encoding="utf-8")
-    with patch("utils.large_text_multilingual_pipeline._run_pipeline", side_effect=RuntimeError("reached executor")):
+    with patch("utils.large_text_multilingual_pipeline._run_pipeline", side_effect=RuntimeError("reached executor")) as execute:
         with pytest.raises(RuntimeError, match="reached executor"):
             resume_pipeline(directory / "large_text_multilingual_manifest.json")
+        assert execute.call_args.kwargs["proofread_mode"] == "basic"

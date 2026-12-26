@@ -568,6 +568,8 @@ class OpenAICompatibleClient:
 
     def _read_target_texts(self, blind_rows: list[dict[str, object]]) -> dict:
         requested = {(str(row['review_key']), str(row['lang']).upper()): row for row in blind_rows}
+        if len(requested) != len(blind_rows):
+            raise ValueError("duplicate blind reading request")
         readings = {}
         runtime = getattr(self, 'runtime', None)
         legacy_keys = {key: runtime.keys(self.checkpoint_identity, 'blind', {'rows': [row]})[0]
@@ -630,17 +632,21 @@ class OpenAICompatibleClient:
                 stage="blind",
             )
             blind = blind.get("rows") if isinstance(blind, dict) else blind
-            if not isinstance(blind, list) or len(blind) != len(dedup_blind_rows) or any(not isinstance(row, dict) for row in blind):
+            if not isinstance(blind, list):
                 raise ValueError("blind semantic reading coverage mismatch")
             dedup_requested = {(str(row['review_key']), str(row['lang']).upper()): row for row in dedup_blind_rows}
             rep_readings: dict[tuple[str, str], dict] = {}
+            counts = Counter((str(r.get("review_key")), str(r.get("lang")).upper())
+                             for r in blind if isinstance(r, dict))
             for reading in blind:
+                if not isinstance(reading, dict):
+                    continue
                 key = (str(reading.get("review_key")), str(reading.get("lang")).upper())
-                if key not in dedup_requested or key in rep_readings or any(
+                if key not in dedup_requested or counts[key] != 1 or any(
                     not isinstance(reading.get(field), str) or not reading[field].strip()
                     for field in ("meaning", "predicate_object", "tone")
                 ):
-                    raise ValueError("invalid blind semantic reading")
+                    continue
                 if dedup_requested[key].get('narrative_review_required') and (
                     reading.get('fluency') not in ('natural', 'concrete_issue')
                     or reading.get('referent_status') not in ('clear', 'ambiguous') or any(
@@ -648,14 +654,14 @@ class OpenAICompatibleClient:
                         for field in ('speech_act', 'referents', 'fluency_reason')
                     )
                 ):
-                    raise ValueError("invalid narrative blind reading")
+                    continue
                 if dedup_requested[key].get('target_neighbors') and (
                     not isinstance(reading.get('reader_effect'), str) or not reading['reader_effect'].strip()
                 ):
-                    raise ValueError("missing blind dialogue reader effect")
+                    continue
                 rep_readings[key] = reading
-            if set(dedup_requested) != set(rep_readings):
-                raise ValueError("blind semantic reading key mismatch")
+            if len(rep_readings) == len(dedup_requested) and len(blind) != len(rep_readings):
+                raise IncompletePhase("unbound blind reading beside complete coverage")
             to_save: dict[str, dict] = {}
             for rep_key, reading in rep_readings.items():
                 for member_key in pending_groups[signature(rep_key, dedup_requested[rep_key])]:
@@ -673,6 +679,8 @@ class OpenAICompatibleClient:
                         to_save[legacy_keys[member_key]] = member_value
             if runtime and to_save:
                 runtime.save_blind_readings(to_save)
+            if not readings:
+                raise ValueError("invalid blind semantic reading")
         return readings
 
     def _audit_with_readings(self, suggestions: list[dict[str, object]], readings: dict) -> list[dict[str, object]]:
@@ -763,8 +771,10 @@ class OpenAICompatibleClient:
             stage="audit",
         )
         result = parsed.get("rows") if isinstance(parsed, dict) else parsed
-        if not isinstance(result, list) or any(not isinstance(row, dict) for row in result):
+        if not isinstance(result, list):
             raise ValueError("audit response must contain a rows array of objects")
+        # Preserve malformed entries as unbound, never assign them by array position.
+        result = [row if isinstance(row, dict) else {} for row in result]
         for row in result:
             key = (str(row.get("review_key")), str(row.get("lang")).upper())
             reading = readings.get(key)
@@ -804,7 +814,10 @@ class OpenAICompatibleClient:
             blind_input(row, row['suggested'])
             for row in suggestions if row.get('semantic_check_required')
         ])
-        results = self._audit_with_readings(suggestions, readings)
+        ready = [row for row in suggestions if not row.get('semantic_check_required') or key(row) in readings]
+        results = self._audit_with_readings(ready, readings)
+        ready_keys = {key(row) for row in ready}
+        results = [row if key(row) in ready_keys else {} for row in results]
         changed = {}
         counts = Counter(key(row) for row in results)
         for row in results:
@@ -821,11 +834,21 @@ class OpenAICompatibleClient:
         if not changed:
             return results
         # Only changed cells get a second target-only reading and audit, not the whole batch.
-        rereadings = self._read_target_texts([
-            blind_input(row, row['prior_audit']['final'])
-            for row in changed.values()
-        ])
-        rechecked = self._audit_with_readings(list(changed.values()), rereadings)
+        retained = [row for row in results if key(row) not in changed]
+        try:
+            rereadings = self._read_target_texts([
+                blind_input(row, row['prior_audit']['final'])
+                for row in changed.values()
+            ])
+            ready = [row for cell, row in changed.items() if cell in rereadings]
+            rechecked = self._audit_with_readings(ready, rereadings) if ready else []
+        except ValueError:
+            # The outer validator checkpoints complete siblings before retrying
+            # only the unresolved changes. Never accept the unverified revision.
+            if not retained:
+                raise
+            return retained
+        rechecked = [row if key(row) in rereadings else {} for row in rechecked]
         for row in rechecked:
             cell = key(row)
             original = originals.get(cell)
@@ -842,7 +865,7 @@ class OpenAICompatibleClient:
             rejected = changed[cell]['prior_audit'].get('rejected_model_decision')
             if rejected:
                 row.setdefault('rejected_model_decision', rejected)
-        return [row for row in results if key(row) not in changed] + rechecked
+        return retained + rechecked
 
 
 def _request_signature(row: dict[str, Any]) -> str:
@@ -1046,6 +1069,8 @@ def _execute_batch(
     cached_requests: dict[str, dict[str, str]] | None = None,
 ) -> tuple[dict[str, dict[str, str]], bool]:
     checkpoint = checkpoint_dir / _checkpoint_name(batch)
+    if len({str(row["request_key"]) for row in batch}) != len(batch):
+        raise ValueError("ambiguous duplicate translation request keys")
     cached_requests = cached_requests if cached_requests is not None else _cached_requests(checkpoint_dir, batch, target_langs)
     accepted = {str(row['request_key']): dict(cached_requests.get(str(row['request_key']), {})) for row in batch}
     feedback: dict[tuple[str, str], str] = {}
@@ -1098,11 +1123,15 @@ def _execute_batch(
                     invalid_envelope = True
                     continue
                 returned.setdefault(str(item['request_key']), []).append(item)
+            # Never assign an orphan by position. When a requested result is
+            # missing or duplicated, salvage only exact, unique siblings.
+            if invalid_envelope and all(len(returned.get(key, [])) == 1 for key in by_key):
+                raise IncompletePhase("unexpected unbound response beside complete translation coverage")
             for key, trusted in by_key.items():
                 matches = returned.get(key, [])
                 for lang in languages:
                     try:
-                        if invalid_envelope or len(matches) != 1:
+                        if len(matches) != 1:
                             raise ValueError('response keys missing, duplicate or unbound')
                         translations = matches[0].get('translations')
                         if not isinstance(translations, dict) or set(translations) - set(languages):

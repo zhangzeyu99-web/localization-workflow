@@ -136,8 +136,11 @@ class RelayRuntime:
         self.active = self.peak_active = 0
         self.cooldown_until = 0.0
         self.rate_limits = self.rate_streak = 0
+        self.pressure_epoch = 0
         self.outage_started: float | None = None
         self.failure_streak = self.success_streak = 0
+        self.stable_since = None
+        self.slow_recovery = False
         self.fatal: FatalRelayError | None = None
         self.attempts: dict[str, int] = {}
         self.requests = self.retries = self.failed_requests = 0
@@ -178,6 +181,7 @@ class RelayRuntime:
                     self.rate_streak = pressure["streak"]
                     self.failure_streak = pressure.get("failures", self.rate_streak)
                     self.success_streak = pressure["successes"]
+                    self.slow_recovery = pressure.get("slow_recovery", self.rate_streak > 1)
             if retry_failed:
                 exhausted = [key for key, count in self.attempts.items() if count >= max_attempts]
                 self._append({"event": "reset_exhausted", "keys": exhausted})
@@ -273,6 +277,7 @@ class RelayRuntime:
             "limit": self.effective_limit, "streak": self.rate_streak,
             "until": time.time() + max(0, self.cooldown_until - self.clock()),
             "successes": self.success_streak, "failures": self.failure_streak,
+            "slow_recovery": self.slow_recovery,
         }}
 
     def request(self, identity: str, stage: str, payload: dict, send):
@@ -301,7 +306,7 @@ class RelayRuntime:
                     if self.active < (1 if self.rate_streak else self.effective_limit) and delay <= 0:
                         break
                     self.condition.wait(timeout=min(max(delay, .05), 1.0))
-                rate_epoch = self.rate_limits
+                rate_epoch = self.pressure_epoch
                 previous = max(self.attempts.get(key, 0) for key in keys)
                 self._append({"event": "send", "stage": stage, "keys": keys,
                               "slot_wait": round(self.clock() - queued, 3)})
@@ -333,10 +338,16 @@ class RelayRuntime:
                     elif error.category in {"transient", "rate_limit"}:
                         self.failure_streak += 1
                         self.success_streak = 0
+                        self.stable_since = None
                         if self.outage_started is None:
                             self.outage_started = self.clock()
                         delay = max(error.retry_after, self.backoff_base * (min(30, 2 ** previous) + self.jitter()))
-                        if error.category == "rate_limit" or self.failure_streak >= 3:
+                        # A burst of responses from the same in-flight cohort is one
+                        # capacity signal. Still honor every individual Retry-After.
+                        if rate_epoch == self.pressure_epoch and (error.category == "rate_limit" or self.failure_streak == 3):
+                            self.pressure_epoch += 1
+                            if self.rate_streak or self.effective_limit < self.limit:
+                                self.slow_recovery = True
                             self.effective_limit = max(1, self.effective_limit // 2)
                         if error.category == "rate_limit":
                             self.rate_streak += 1
@@ -356,13 +367,20 @@ class RelayRuntime:
                 continue
             else:
                 with self.condition:
-                    if rate_epoch == self.rate_limits:
+                    if rate_epoch == self.pressure_epoch:
                         self.rate_streak = self.failure_streak = 0
                         self.outage_started = None
                         self.success_streak += 1
-                        if self.success_streak >= 20:
+                        if self.stable_since is None:
+                            self.stable_since = self.clock()
+                        sustained = (not self.slow_recovery and self.success_streak >= 8
+                                     and self.clock() - self.stable_since >= 30)
+                        if self.success_streak >= 20 or sustained:
                             self.effective_limit = min(self.limit, self.effective_limit + 1)
                             self.success_streak = 0
+                            self.stable_since = None
+                            if self.effective_limit == self.limit:
+                                self.slow_recovery = False
                     usage = metadata.get("usage")
                     if isinstance(usage, dict) and usage:
                         for name, value in usage.items():

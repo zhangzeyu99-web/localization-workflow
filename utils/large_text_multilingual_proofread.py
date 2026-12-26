@@ -302,6 +302,36 @@ def _review_row(row: dict[str, Any], review_key: str, target_langs: list[str]) -
     }
 
 
+def _segment_review_row(row: dict, review_key: str, slots: dict, target_langs: list[str]) -> dict:
+    source_slot = slots[target_langs[0]].source
+    term_hits = [
+        hit
+        for hit in (row.get("term_hits") or [])
+        if isinstance(hit, dict)
+        and str(hit.get("source") or hit.get("CN") or hit.get("term") or "")
+        in source_slot
+    ]
+    context = source_context(row)
+    slot_context = {**context, 'segment_source_context': slots[target_langs[0]].source_context} if isinstance(context, dict) else slots[target_langs[0]].source_context
+    slot_name_check = requires_name_semantic_check({**row, 'cn': source_slot, 'term_hits': term_hits})
+    return {
+        "review_key": review_key,
+        "cn": source_slot,
+        "translation_source": source_slot,
+        "source_mode": "cn",
+        "reference_en": "",
+        "reference_en_status": "not_requested",
+        "context": slot_context,
+        "seed_origin": row.get('seed_origin') or '',
+        "name_semantic_check_required": slot_name_check,
+        **({"narrative_review_required": True} if requires_narrative_review(row) else {}),
+        "risk_flags": row.get("risk_flags") or [],
+        "protected_tokens": [],
+        "term_hits": term_hits,
+        "translations": {lang: slots[lang].target for lang in target_langs},
+    }
+
+
 def _is_high_risk_review_row(row: dict[str, object]) -> bool:
     return bool(focus_reasons(row))
 
@@ -422,12 +452,34 @@ def _release_proofread_lock(lock_path: Path) -> None:
         lock_path.unlink(missing_ok=True)
 
 
+def _position_key(parent: dict, lang: str, review_key: str, projected: str, parent_keys: dict) -> str:
+    signature, _, index = review_key.partition(':segment:')
+    location = [parent.get(k) for k in ('source_file', 'sheet', 'row', 'key', 'id')]
+    if not any(location):
+        return projected
+    # A sibling-language edit must not invalidate this language, but a change
+    # elsewhere in the same structured target can change a fragment's meaning.
+    whole = projected
+    if index:
+        if (signature, lang) not in parent_keys:
+            parent_keys[signature, lang] = _review_item_key(_review_row(parent, signature, [lang]), lang)
+        whole = parent_keys[signature, lang]
+    return 'pos1:' + _batch_checkpoint(Path('.'), 'located-cell-v1', [
+        dict(location=location, whole=whole, segment=index, projected=projected)
+    ]).stem
+
+
+def _checkpoint_slot(cache_key: str, review_key: str, lang: str) -> tuple[str, str, str]:
+    # Older projections contain no location. They require the exact original key.
+    return cache_key, lang, review_key.partition(':segment:')[2] if cache_key.startswith('pos1:') else review_key
+
+
 def _load_review_item_checkpoints(
     checkpoint_dir: Path,
     target_langs: list[str],
-) -> dict[tuple[str, str], dict[str, Any]]:
-    reusable: dict[tuple[str, str], dict[str, Any]] = {}
-    conflicts: set[tuple[str, str]] = set()
+) -> dict[tuple[str, str, str], dict[str, Any]]:
+    reusable: dict[tuple[str, str, str], dict[str, Any]] = {}
+    conflicts: set[tuple[str, str, str]] = set()
     allowed_langs = set(target_langs)
     for checkpoint in sorted(checkpoint_dir.glob("*.jsonl")):
         try:
@@ -449,7 +501,7 @@ def _load_review_item_checkpoints(
                 continue
             cache_key = str(row.get('cache_key') or review_key)
             normalized.update(review_key=cache_key, cache_key=cache_key)
-            item_key = (cache_key, lang)
+            item_key = _checkpoint_slot(cache_key, review_key, lang)
             previous = reusable.get(item_key)
             if previous is not None and previous != normalized:
                 conflicts.add(item_key)
@@ -473,8 +525,8 @@ def _rekey_audit(row: dict[str, Any], review_key: str) -> dict[str, Any]:
     return result
 
 
-def _index_audit_checkpoints(checkpoint_dir: Path) -> dict[str, list[dict]]:
-    indexed: dict[str, list[dict]] = {}
+def _index_audit_checkpoints(checkpoint_dir: Path) -> dict[tuple[str, str, str], list[dict]]:
+    indexed: dict[tuple[str, str, str], list[dict]] = {}
     for checkpoint in sorted(checkpoint_dir.glob('*.jsonl')):
         try:
             records = _read_jsonl(checkpoint)
@@ -482,27 +534,54 @@ def _index_audit_checkpoints(checkpoint_dir: Path) -> dict[str, list[dict]]:
             continue
         for record in records:
             key = str(record.get('cache_key') or '')
-            if key:
-                indexed.setdefault(key, []).append(record)
+            review_key = str(record.get('review_key') or '')
+            lang = str(record.get('lang') or '').upper()
+            if key and review_key and lang:
+                indexed.setdefault(_checkpoint_slot(key, review_key, lang), []).append(record)
     return indexed
 
 
-def _load_audit_item_checkpoints(checkpoint_dir: Path, fixes: list[dict[str, Any]], *, indexed=None) -> dict[str, dict[str, Any]]:
+def _complete_saved_audit(record: dict, normalized: dict) -> bool:
+    # Saved receipts, unlike live ACCEPT replies, must already contain the final text.
+    if (record.get('audit_tier', 'independent') != 'independent'
+            or record.get('final') != normalized['final'] or not isinstance(record.get('reason'), str)
+            or not record['reason'].strip()):
+        return False
+    for field in ('independent_target_reading', 'rejected_model_decision'):
+        if field not in record:
+            continue
+        evidence = record[field]
+        if (not isinstance(evidence, dict) or evidence.get('review_key') != record['review_key']
+                or str(evidence.get('lang', '')).upper() != normalized['lang']):
+            return False
+    return True
+
+
+def _load_audit_item_checkpoints(
+    checkpoint_dir: Path, fixes: list[dict[str, Any]], *, indexed=None, cache_keys=None,
+) -> dict[tuple[str, str], dict[str, Any]]:
     indexed = _index_audit_checkpoints(checkpoint_dir) if indexed is None else indexed
-    reusable: dict[str, dict[str, Any]] = {}
-    conflicts: set[str] = set()
+    reusable: dict[tuple[str, str], dict[str, Any]] = {}
     for fix in fixes:
-        key = _audit_item_key(fix)
-        for record in indexed.get(key, ()):
+        cell = (fix['review_key'], fix['lang'])
+        legacy_key = _audit_item_key(fix)
+        key = cache_keys[cell] if cache_keys else legacy_key
+        records = indexed.get(_checkpoint_slot(key, *cell), [])
+        if key != legacy_key:
+            records = records + indexed.get(_checkpoint_slot(legacy_key, *cell), [])
+        for record in records:
+            candidate = _rekey_audit(record, cell[0])
             try:
-                normalized = _validate_audit([fix], [_rekey_audit(record, fix['review_key'])])[(fix['review_key'], fix['lang'])]
+                normalized = _validate_audit([fix], [candidate])[cell]
             except ValueError:
                 continue
-            normalized = _rekey_audit(normalized, key)
-            if key in reusable and reusable[key] != normalized:
-                conflicts.add(key)
-            reusable[key] = normalized
-    return {key: row for key, row in reusable.items() if key not in conflicts}
+            if not _complete_saved_audit(record, normalized):
+                continue
+            if cell in reusable and reusable[cell] != normalized:
+                del reusable[cell]
+                break
+            reusable[cell] = normalized
+    return reusable
 
 
 def _validate_suggestions(
@@ -578,6 +657,42 @@ def _validate_suggestions(
     return validated
 
 
+def _requires_semantic_check(row: dict) -> bool:
+    return (bool(row.get("narrative_review_required") or row.get("dialogue_evidence")
+                 or row.get("name_semantic_check_required"))
+            or any("dialogue" in str(flag).lower() or "idiom" in str(flag).lower()
+                   for flag in row.get("risk_flags") or []))
+
+
+def _validate_semantic_evidence(fix: dict, row: dict, selected: str, decision: str) -> None:
+    check = row.get("semantic_check")
+    if fix.get("narrative_review_required") or (fix.get("semantic_check_required") and decision in {"ACCEPT", "REVISE"}):
+        if not isinstance(check, dict) or any(
+            not isinstance(check.get(field), str) or not check[field].strip()
+            for field in ("source_meaning", "final_meaning")
+        ) or any(check.get(field) is not True for field in (
+            "meaning_preserved", "roles_preserved", "tone_preserved"
+        )):
+            raise ValueError("dialogue semantic evidence missing or contradicts accepted change")
+    if fix.get('name_semantic_check_required'):
+        if not isinstance(check, dict) or check.get('target_text') != selected or any(
+            not isinstance(check.get(field), str) or not check[field].strip()
+            for field in ('source_meaning', 'final_meaning')
+        ) or any(check.get(field) is not True for field in (
+            'meaning_preserved', 'roles_preserved', 'tone_preserved',
+            'head_and_modifiers_preserved', 'no_invented_entities', 'natural_target'
+        )):
+            raise ValueError('name semantic evidence missing or contradicts selected final')
+        reading = row.get('independent_target_reading')
+        if not isinstance(reading, dict) or reading.get('text') != selected or any(
+            not isinstance(reading.get(field), str) or not reading[field].strip()
+            for field in ('meaning', 'predicate_object', 'tone')
+        ):
+            raise ValueError('name semantic reading must be bound to the selected final text')
+    if fix.get("narrative_review_required"):
+        _validate_narrative_selection(fix, row, selected, decision)
+
+
 def _validate_audit(
     fixes: list[dict[str, Any]],
     decisions: list[dict[str, object]],
@@ -644,31 +759,7 @@ def _validate_audit(
             if defects:
                 raise ValueError(f"decision changes a gameplay condition: {defects}")
         check = row.get("semantic_check")
-        if fix.get("narrative_review_required") or (fix.get("semantic_check_required") and decision in {"ACCEPT", "REVISE"}):
-            if not isinstance(check, dict) or any(
-                not isinstance(check.get(field), str) or not check[field].strip()
-                for field in ("source_meaning", "final_meaning")
-            ) or any(check.get(field) is not True for field in (
-                "meaning_preserved", "roles_preserved", "tone_preserved"
-            )):
-                raise ValueError("dialogue semantic evidence missing or contradicts accepted change")
-        if fix.get('name_semantic_check_required'):
-            if not isinstance(check, dict) or check.get('target_text') != selected or any(
-                not isinstance(check.get(field), str) or not check[field].strip()
-                for field in ('source_meaning', 'final_meaning')
-            ) or any(check.get(field) is not True for field in (
-                'meaning_preserved', 'roles_preserved', 'tone_preserved',
-                'head_and_modifiers_preserved', 'no_invented_entities', 'natural_target'
-            )):
-                raise ValueError('name semantic evidence missing or contradicts selected final')
-            reading = row.get('independent_target_reading')
-            if not isinstance(reading, dict) or reading.get('text') != selected or any(
-                not isinstance(reading.get(field), str) or not reading[field].strip()
-                for field in ('meaning', 'predicate_object', 'tone')
-            ):
-                raise ValueError('name semantic reading must be bound to the selected final text')
-        if fix.get("narrative_review_required"):
-            _validate_narrative_selection(fix, row, selected, decision)
+        _validate_semantic_evidence(fix, row, selected, decision)
         if decision == "ACCEPT" and selected != proposed:
             raise ValueError("ACCEPT must preserve the suggestion verbatim; changed wording needs REVISE")
         normalized = {
@@ -688,6 +779,15 @@ def _validate_audit(
     return result
 
 
+def _audit_receipt(fix: dict, decision: dict) -> dict:
+    # A compact ACCEPT may omit the selected text, but a persisted independent
+    # verdict needs a concrete reason, just like a recovered checkpoint.
+    result = _validate_audit([fix], [decision])[(fix["review_key"], fix["lang"])]
+    if not isinstance(decision.get("reason"), str) or not decision["reason"].strip():
+        raise ValueError("independent audit requires a reason")
+    return result
+
+
 def _retry_validated_cells(
     batch: list[dict[str, Any]],
     request: Callable[[list[dict[str, Any]]], list[dict[str, Any]]],
@@ -701,6 +801,8 @@ def _retry_validated_cells(
         return str(row.get('review_key') or ''), str(row.get('lang') or '').upper()
 
     trusted = {cell(row): row for row in batch}
+    if len(trusted) != len(batch):
+        raise ValueError(f'{phase} coverage mismatch: duplicate input cells')
     accepted: dict[tuple[str, str], dict[str, Any]] = {}
     feedback: dict[tuple[str, str], str] = {}
     blocked: set[tuple[str, str]] = set()
@@ -713,13 +815,14 @@ def _retry_validated_cells(
                      for key, row in pending.items()]
         try:
             response = request(wire_rows)
-            if not isinstance(response, list) or any(not isinstance(row, dict) for row in response):
+            if not isinstance(response, list):
                 raise ValueError(f'{phase} coverage mismatch: response must be an array of cell objects')
-            counts = Counter(cell(row) for row in response)
-            extras = counts.keys() - pending.keys()
-            if extras:
-                # Unbound output cannot be silently dropped to claim full coverage.
-                raise ValueError(f'{phase} coverage mismatch: unexpected cells={sorted(extras)}; return only requested cells')
+            bound = [row for row in response if isinstance(row, dict) and cell(row) in pending]
+            counts = Counter(cell(row) for row in bound)
+            if len(bound) != len(response) and all(counts[k] == 1 for k in pending):
+                # There is no identifiable failed cell to retry. Fail closed
+                # without resending the entire batch or inventing an owner.
+                break
         except RequestBudgetExceeded as exc:
             blocked.update(exc.cells or pending.keys())
             feedback.update({key: str(exc) for key in blocked})
@@ -737,10 +840,12 @@ def _retry_validated_cells(
             if not blocked:
                 return [accepted[key] for key in trusted]
             break
+        except IncompletePhase:
+            raise
         except ValueError as exc:
             feedback = {key: str(exc) for key in pending}
         else:
-            by_cell = {cell(row): row for row in response}
+            by_cell = {cell(row): row for row in bound}
             feedback = {}
             for key, row in pending.items():
                 if counts[key] != 1:
@@ -760,7 +865,8 @@ def _retry_validated_cells(
             runtime.note_validation(phase, feedback)
         if feedback == previous_feedback:
             break
-    raise ValueError(f'cell validation failed after {attempt + 1} attempts: {feedback}; exhausted={sorted(blocked)}')
+    raise ValueError(f'{phase} coverage mismatch: cell validation failed after {attempt + 1} attempts: '
+                     f'{feedback}; exhausted={sorted(blocked)}')
 
 
 def _validate_narrative_selection(fix: dict, row: dict, selected: str, decision: str) -> None:
@@ -931,34 +1037,7 @@ def run_deep_proofread(
             if any(slot.source != source_slot for slot in slots.values()):
                 raise ValueError(f"structured review source slot mismatch for row {row.get('key')}")
             review_key = f"{signature}:segment:{index}"
-            term_hits = [
-                hit
-                for hit in (row.get("term_hits") or [])
-                if isinstance(hit, dict)
-                and str(hit.get("source") or hit.get("CN") or hit.get("term") or "")
-                in source_slot
-            ]
-            context = source_context(row)
-            slot_context = {**context, 'segment_source_context': slots[target_langs[0]].source_context} if isinstance(context, dict) else slots[target_langs[0]].source_context
-            slot_name_check = requires_name_semantic_check({**row, 'cn': source_slot, 'term_hits': term_hits})
-            review_rows.append(
-                {
-                    "review_key": review_key,
-                    "cn": source_slot,
-                    "translation_source": source_slot,
-                    "source_mode": "cn",
-                    "reference_en": "",
-                    "reference_en_status": "not_requested",
-                    "context": slot_context,
-                    "seed_origin": row.get('seed_origin') or '',
-                    "name_semantic_check_required": slot_name_check,
-                    **({"narrative_review_required": True} if requires_narrative_review(row) else {}),
-                    "risk_flags": row.get("risk_flags") or [],
-                    "protected_tokens": [],
-                    "term_hits": term_hits,
-                    "translations": {lang: slots[lang].target for lang in target_langs},
-                }
-            )
+            review_rows.append(_segment_review_row(row, review_key, slots, target_langs))
     proof_dir = Path(manifest["work_dir"]) / "deep_proofread"
     proof_dir.mkdir(parents=True, exist_ok=True)
     proofread_lock = _acquire_proofread_lock(proof_dir)
@@ -977,13 +1056,20 @@ def run_deep_proofread(
         review_checkpoint_dir = proof_dir / "review_batches" / review_scope
         review_checkpoint_dir.mkdir(parents=True, exist_ok=True)
         saved_items = _load_review_item_checkpoints(review_checkpoint_dir, target_langs)
-        review_cache_keys = {(str(row['review_key']), lang): _review_item_key(row, lang)
-                             for row in review_rows for lang in target_langs}
+        review_cache_keys = {}
+        parent_keys = {}
         reusable: dict[tuple[str, str], dict[str, Any]] = {}
         for row in review_rows:
             for lang in target_langs:
                 cell = (str(row['review_key']), lang)
-                cached = saved_items.get((review_cache_keys[cell], lang)) or saved_items.get(cell)
+                parent = representatives[cell[0].partition(':segment:')[0]]
+                projected = _review_item_key(row, lang)
+                key = review_cache_keys[cell] = _position_key(parent, lang, cell[0], projected, parent_keys)
+                cached = saved_items.get(_checkpoint_slot(key, *cell))
+                if cached is None:
+                    cached = saved_items.get(_checkpoint_slot(projected, *cell))
+                if cached is None and ':segment:' not in cell[0]:
+                    cached = saved_items.get((cell[0], lang, cell[0]))  # Legacy plain cells.
                 if cached is None:
                     continue
                 try:
@@ -1082,11 +1168,7 @@ def run_deep_proofread(
                     'current': (trusted.get('translations') or {}).get(suggestion['lang'], ''),
                     'dialogue_evidence': _language_evidence(trusted.get('dialogue_evidence'), suggestion['lang']),
                     **({'narrative_review_required': True} if trusted.get('narrative_review_required') else {}),
-                    'semantic_check_required': bool(trusted.get('narrative_review_required')) or bool(trusted.get('dialogue_evidence'))
-                    or bool(trusted.get('name_semantic_check_required')) or any(
-                        'dialogue' in str(flag).lower() or 'idiom' in str(flag).lower()
-                        for flag in (trusted.get('risk_flags') or [])
-                    ),
+                    'semantic_check_required': _requires_semantic_check(trusted),
                 }
                 lang_legacy_fixes[(fix['review_key'], fix['lang'])] = {**fix, 'context': str(fix.get('context') or '')}
                 fix['context'] = _language_context(fix.get('context') or '', fix['lang'])
@@ -1136,12 +1218,17 @@ def run_deep_proofread(
                 # A sample is already a reduction. Never sample the selected KEEP cells again.
                 lang_tiers["all_selected_sample" if sampled else "all_full_audit"] = len(lang_fixes)
 
-            lang_cache_keys = {(row['review_key'], row['lang']): _audit_item_key(row) for row in lang_api_fixes}
-            lang_reusable_audits = _load_audit_item_checkpoints(audit_checkpoint_dir, lang_api_fixes, indexed=audit_index)
+            lang_cache_keys = {}
+            for fix in lang_api_fixes:
+                key = fix['review_key']
+                parent = representatives[key.partition(':segment:')[0]]
+                lang_cache_keys[(key, lang)] = _position_key(parent, lang, key, _audit_item_key(fix), parent_keys)
+            lang_reusable_audits = _load_audit_item_checkpoints(
+                audit_checkpoint_dir, lang_api_fixes, indexed=audit_index, cache_keys=lang_cache_keys)
             lang_audit_jobs: list[tuple[list[dict[str, Any]], Path]] = []
             for batch in _partition_requests(lang_api_fixes, max_rows=batch_size, max_chars=48000, output_languages=1,
                                              stage="audit"):
-                missing = [row for row in batch if lang_cache_keys[(row['review_key'], row['lang'])] not in lang_reusable_audits]
+                missing = [row for row in batch if (row['review_key'], row['lang']) not in lang_reusable_audits]
                 if missing:
                     legacy = _batch_checkpoint(
                         audit_checkpoint_dir,
@@ -1159,25 +1246,34 @@ def run_deep_proofread(
                             accepted = {}
                             for fix in missing:
                                 cell = (fix['review_key'], fix['lang'])
+                                # Legacy batches lack the whole-cell proposed context for segments.
+                                if ':segment:' in cell[0]:
+                                    continue
                                 hits = by_cell.get(cell, [])
                                 if len(hits) != 1:
                                     continue
                                 try:
-                                    accepted.update(_validate_audit([fix], hits))
+                                    normalized = _validate_audit([fix], hits)[cell]
+                                    if _complete_saved_audit(hits[0], normalized):
+                                        accepted[cell] = normalized
                                 except ValueError:
                                     continue
                             if accepted:
                                 _write_jsonl(_batch_checkpoint(audit_checkpoint_dir, 'audit-v1', batch), [
                                     {**row, 'cache_key': lang_cache_keys[cell]} for cell, row in accepted.items()
                                 ])
-                                lang_reusable_audits.update({lang_cache_keys[cell]: row for cell, row in accepted.items()})
+                                lang_reusable_audits.update(accepted)
                                 missing = [r for r in missing if (r['review_key'], r['lang']) not in accepted]
                 for row in batch:
-                    cached = lang_reusable_audits.get(lang_cache_keys[(row['review_key'], row['lang'])])
+                    cached = lang_reusable_audits.get((row['review_key'], row['lang']))
                     if cached is not None:
-                        lang_decisions.append(_rekey_audit(cached, row['review_key']))
+                        lang_decisions.append(cached)
                 if missing:
                     lang_audit_jobs.append((missing, _batch_checkpoint(audit_checkpoint_dir, 'audit-v1', missing)))
+            if audit_policy == "all" and len(lang_audit_jobs) > 1:
+                # Prioritize ready batches, without repacking checkpoints or omitting KEEP.
+                lang_audit_jobs.sort(key=lambda job: -sum(
+                    _requires_independent_audit(fix, low_risk_sample_rate=0)[0] for fix in job[0]))
             return (
                 lang_fixes,
                 lang_legacy_fixes,
@@ -1258,7 +1354,7 @@ def run_deep_proofread(
                 return _retry_validated_cells(
                     batch,
                     auditor.audit_batch,
-                    lambda row, decision: _validate_audit([row], [decision])[(row['review_key'], row['lang'])],
+                    _audit_receipt,
                     checkpoint,
                     audit_cache_keys_all,
                     phase='audit',
@@ -1422,7 +1518,7 @@ def run_deep_proofread(
                 batch, checkpoint = job
                 return _retry_validated_cells(
                     batch, auditor.audit_batch,
-                    lambda row, decision: _validate_audit([row], [decision])[(row['review_key'], row['lang'])],
+                    _audit_receipt,
                     checkpoint, audit_cache_keys, phase='audit', runtime=getattr(auditor, 'runtime', None),
                 )
 

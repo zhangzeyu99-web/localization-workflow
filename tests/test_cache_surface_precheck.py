@@ -8,6 +8,79 @@ from utils.quality_harness import scan_cache_surface, scan_workbook
 
 
 class CacheSurfaceTests(unittest.TestCase):
+    def test_nested_tag_arguments_do_not_hide_the_first_visible_word(self):
+        from utils.quality_harness import check_row
+        for prefix, sentence in (
+            ('<outline color=#<@1> width=<@2>><color=#ffffff>', 'Select a reward.'),
+            ('<outline color="#<@1>" width=<@2>><color=#A<@3>FCA<@4>>', 'To claim a reward, select it.'),
+            ('<color=#A<@1>FCA<@2>>', 'Choose a reward.'),
+        ):
+            with self.subTest(prefix=prefix):
+                suffix = '</color></outline>' if prefix.startswith('<outline') else '</color>'
+                source = prefix + '请选择要领取的奖励。' + suffix
+                target = prefix + sentence + suffix
+
+                def checks(text):
+                    return {i.check_type for i in check_row('any', source, text)}
+
+                self.assertNotIn('leading_lowercase', checks(target))
+                lower = prefix + sentence.lower() + suffix
+                self.assertIn('leading_lowercase', checks(lower))
+                self.assertIn('markup_binding_mismatch', checks(target.replace('<@2>', '<@9>')))
+                self.assertIn('markup_binding_mismatch', checks(target.replace('</color>', '')))
+                row = {'cn': source, 'translations': {'EN': lower}}
+                self.assertEqual(scan_cache_surface([row], ['EN'])['issue_counts']['leading_lowercase'], 1)
+
+    def test_signed_runtime_value_is_not_the_first_word(self):
+        from utils.quality_harness import check_row
+        for target in ('+{num1} points', '+{num1} Points', '<b>+{num1}</b> Points', '-{num1} points'):
+            with self.subTest(target=target):
+                source = target.rsplit(' ', 1)[0] + ' 积分'
+                self.assertNotIn('leading_lowercase', {i.check_type for i in check_row('1', source, target)})
+        for target in ('+{num1} points have been added.', 'claim +{num1} points now.'):
+            self.assertIn('leading_lowercase', {i.check_type for i in check_row('1', '请领取本次完成任务获得的+{num1}积分。', target)})
+        self.assertTrue(any(i.check_type.startswith('variable') for i in
+                            check_row('1', '+{num1} 积分', '+{num2} Points')))
+
+    def test_bound_name_only_preserves_its_own_case_and_not_length(self):
+        source = '破土计划开启条件'
+        target = 'Project Groundbreak Unlock Requirements'
+        hit = {'source': '破土计划', 'translations': {'EN': 'Project Groundbreak'}, 'required': True}
+
+        def issues(text, evidence):
+            row = {'id': 'same', 'cn': source, 'translations': {'EN': text}, 'term_hits': [evidence]}
+            return {i['check_type']: i['auto_fix'] for i in scan_cache_surface([row], ['EN'])['issues']}
+
+        expected = 'Project Groundbreak unlock requirements'
+        self.assertEqual(issues(target, hit)['title_case_overuse'], expected)
+        self.assertIn('ui_length_overflow', issues(target, hit))
+        self.assertEqual(set(issues(expected, hit)), {'ui_length_overflow'})
+        self.assertNotIn('title_case_overuse', issues('Unlock Project Groundbreak', hit))
+        self.assertNotIn('title_case_overuse', issues('How to unlock Project Groundbreak', hit))
+        self.assertEqual(issues('Cannot Unlock Project Groundbreak', hit)['title_case_overuse'],
+                         'Cannot unlock Project Groundbreak')
+        for mismatch in (dict(hit, source='另一计划'), dict(hit, category='soft'),
+                         dict(hit, ambiguous_languages=['EN']), dict(hit, required=False)):
+            self.assertIn('title_case_overuse', issues('Unlock Project Groundbreak', mismatch))
+        self.assertIn('title_case_overuse', issues('Unlock Project Groundbreaking', hit))
+        self.assertEqual(issues('Project Groundbreak Unlock {num1} Rewards', hit)['title_case_overuse'],
+                         'Project Groundbreak unlock {num1} rewards')
+        self.assertEqual(issues('Project Groundbreak Project Failed', hit)['title_case_overuse'],
+                         'Project Groundbreak project failed')
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'text.xlsx'
+            wb = Workbook()
+            wb.active.append(['ID', 'CN', 'EN'])
+            wb.active.append(['same', source, target])
+            terms = wb.create_sheet('Glossary')
+            terms.append(['ID', 'CN', 'EN'])
+            terms.append(['name', hit['source'], hit['translations']['EN']])
+            wb.save(path)
+            wb.close()
+            result = scan_workbook(path, auto_discover_terms=False)
+            self.assertEqual([r['auto_fix'] for r in result.issues if r['check_type'] == 'title_case_overuse'],
+                             [expected])
+
     def test_same_rules_before_export_and_no_cross_sheet_id_merge(self):
         rows = [
             {'id': '1', 'cn': '领取奖励', 'translations': {'EN': 'Claim all rewards now immediately'}},

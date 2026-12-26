@@ -67,6 +67,8 @@ class LargeTextMultilingualRunnerTests(unittest.TestCase):
                 )
 
     def test_finalize_recovered_manifest_closes_verified_failed_run(self) -> None:
+        from utils.large_text_multilingual_proofread import _review_signature
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             items = root / "items.jsonl"
@@ -83,12 +85,18 @@ class LargeTextMultilingualRunnerTests(unittest.TestCase):
             manifest_path = Path(manifest["manifest_path"])
             manifest["status"] = "api_translate_failed"
             manifest["phase_status"]["api_translate"] = "failed"
+            initial = manifest_path.parent / "initial_cache.jsonl"
+            manifest.setdefault("artifacts", {})["initial_cache"] = str(initial)
             manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
-            final_cache = root / "final_cache.jsonl"
-            write_jsonl(final_cache, [{"key": "1", "translations": {"EN": "Text"}}])
+            folder = manifest_path.parent / "deep_proofread"
+            folder.mkdir()
+            final_cache = folder / "final_cache.jsonl"
+            row = {"key": "1", "cn": "短文本", "translations": {"EN": "Text"}}
+            write_jsonl(initial, [row])
+            write_jsonl(final_cache, [row])
             lint = root / "final_cache_lint.json"
             lint.write_text(json.dumps({"hard_blockers": 0, "ok_to_apply": True}), encoding="utf-8")
-            proof = root / "proofread_summary.json"
+            proof = folder / "proofread_apply_summary.json"
             proof.write_text(json.dumps({"reviewed_rows": 1, "final_cache": str(final_cache)}), encoding="utf-8")
             dry_run = root / "apply_dry_run.json"
             dry_run.write_text(json.dumps({"ok": True}), encoding="utf-8")
@@ -127,7 +135,19 @@ class LargeTextMultilingualRunnerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "proofread summary"):
                 runner.finalize_recovered_manifest(manifest_path, **inputs)
             readback.write_text(json.dumps(gate), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "review evidence"):
+                runner.finalize_recovered_manifest(manifest_path, **inputs)
+            self.assertEqual(runner.load_manifest(manifest_path)["status"], "api_translate_failed")
+            first, second = folder / "review_suggestions.jsonl", folder / "audit_decisions.jsonl"
+            cell = dict(review_key=_review_signature(row, ["EN"]), lang="EN", reason="ok")
+            write_jsonl(first, [dict(cell, status="KEEP", suggested="Text")])
+            write_jsonl(second, [dict(cell, decision="ACCEPT", final="Text", audit_tier="independent")])
+            valid.update(suggestions_jsonl=str(first), audit_jsonl=str(second), reviewed_cells=1,
+                         audited_cells=1, audit_api_cells=1, audited_keep_cells=1,
+                         audit_auto_accepted_low_risk_cells=0)
+            proof.write_text(json.dumps(valid), encoding="utf-8")
             updated = runner.finalize_recovered_manifest(manifest_path, **inputs)
+            self.assertTrue(updated["review_evidence"])
             self.assertEqual(updated["review_coverage"]["level"], "full_two_pass")
             self.assertEqual(updated["status"], "complete")
             self.assertTrue(

@@ -370,10 +370,52 @@ def numeric_values(text: str) -> set[Decimal]:
     return values
 
 
-def source_numeric_values(row: dict[str, Any], *, preserve_small: bool = False) -> set[Decimal]:
-    src = source_text(row)
+def _list_marker(ordinal: int) -> str:
+    return rf'^[ \t]*{ordinal}(?:\.(?!\d)|[)）、:：])'
+
+
+def _numbered_quantities(src: str, target: str = '') -> dict[int, tuple[int, Decimal]]:
+    """Identify compact CN list items without splitting ordinary decimal amounts."""
+    if not re.search(r'(?m)^[ \t]*\d+\.\d+(?:个|点)', src):
+        return {}
+    lines = src.split('\n')
+    targets = target.replace(r'\n', '\n').split('\n')
+    result = {}
+    for i, line in enumerate(lines):
+        item = re.match(r'[ \t]*(\d+)\.(\d+)(?=个|点)', line)
+        if not item:
+            continue
+        ordinal = int(item[1])
+        for step in (-1, 1):
+            j = i + step
+            if not 0 <= j < len(lines):
+                continue
+            neighbor = re.match(rf'[ \t]*{ordinal + step}\.(.*)', lines[j])
+            if not neighbor:
+                continue
+            # Two adjacent decimals alone are ambiguous. Require list formatting
+            # in the corresponding targets as well when both start with numbers.
+            if neighbor[1][:1].isdigit() and not all(
+                k < len(targets) and re.match(_list_marker(n), targets[k])
+                for k, n in ((i, ordinal), (j, ordinal + step))
+            ):
+                continue
+            result[i] = (ordinal, Decimal(item[2]))
+            break
+    return result
+
+
+def source_numeric_values(row: dict[str, Any], *, preserve_small: bool = False,
+                          numbered: dict[int, tuple[int, Decimal]] | None = None) -> set[Decimal]:
+    src = source_text(row).replace(r'\n', '\n')
     src = re.sub(r"\d+(?:[,.]\d+)?\s*(?:月|월)", "", src)
-    src = re.sub(r"(?<=\d)\.(?=\d点)", " ", src)
+    if numbered is None:
+        numbered = _numbered_quantities(src)
+    if numbered:
+        lines = src.split('\n')
+        for i in numbered:
+            lines[i] = re.sub(r'^([ \t]*\d+\.)', r'\1 ', lines[i])
+        src = '\n'.join(lines)
     src = re.sub(r'(?m)^(\s*\d+)\.(?=\d+(?:级|[:：]))',r'\1. ',src)
     src = re.sub(r'([:：]\d{2}),(?=\d{1,2}[:：])',r'\1;',src)
     src = re.sub(r'第(\d+(?:[,，、]\d+)+)(?=次|名|天)',lambda match:'第'+re.sub(r'[,，、]',';',match[1]),src)
@@ -393,6 +435,7 @@ def source_numeric_values(row: dict[str, Any], *, preserve_small: bool = False) 
                 and not re.search(rf"(?<!\d){int(value)}\s*%", src)
             )
         }
+    values.update(value for _, value in numbered.values())
     reference_en = str(row.get("reference_en") or "")
     for left, right in re.findall(r"(?<![\d:：])(\d+)\s*[-–—]\s*(\d+)(?![\d:：])", reference_en):
         joined = Decimal(left + right)
@@ -643,7 +686,17 @@ def pair_integrity_issues(row: dict[str, Any], lang: str, target: str, punctuati
         # Only a complete, matching calendar range can replace these numeric tokens.
         source_visible=re.sub(r'(?<![\d.])(\d{1,2})\.(\d{1,2})\s*[-–~]\s*(\d{1,2})\.(\d{1,2})(?=日期间|活动期间|期间)',localized_date_range,source_visible)
     source_row = {**row, 'cn': source_visible}
-    missing = {value for value in source_numeric_values(source_row, preserve_small=base_lang in WORDS) if not numeric_value_present(value, target_numbers)}
+    numbered = _numbered_quantities(source_visible.replace(r'\n', '\n'), target_visible)
+    expected = source_numeric_values(source_row, preserve_small=base_lang in WORDS, numbered=numbered)
+    missing = {value for value in expected if not numeric_value_present(value, target_numbers)}
+    if numbered:
+        target_lines = target_visible.replace(r'\n', '\n').split('\n')
+        for i, (ordinal, value) in numbered.items():
+            # Never let an ordinal (or a number on another line) stand in for the quantity.
+            line = target_lines[i] if i < len(target_lines) else ''
+            body = re.sub(_list_marker(ordinal), '', line)
+            if value not in numeric_values(body):
+                missing.add(value)
     if missing:
         issues.append(("number_missing", f"missing numeric value(s): {sorted(str(value) for value in missing)}"))
     issues.extend(quantity_issues(source, target, lang))

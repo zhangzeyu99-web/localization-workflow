@@ -180,7 +180,7 @@ def run_machine_review(
     _run_name_policy_checks(states, term_lookup, lang)
 
     print("[10/10] 可读缩写/截断词检查")
-    _run_readability_checks(states, lang)
+    _run_readability_checks(states, lang, term_lookup)
 
     total_issues = sum(len(s.issues) for s in states.values())
     print(f"\n       机审发现 {total_issues} 个问题")

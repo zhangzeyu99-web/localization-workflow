@@ -135,7 +135,7 @@ def test_structured_name_keeps_project_guidance_and_audits_real_selected_text(tm
             assert request['context']['segment_context']['project_style'] == 'Use the established title.'
             assert request['seed_origin'] == seed_origin
             return [{'review_key': request['review_key'], 'lang': 'EN', 'decision': 'ACCEPT',
-                     'final': 'Queen of Hearts', **evidence('Queen of Hearts')}]
+                     'final': 'Queen of Hearts', 'reason': 'Established title.', **evidence('Queen of Hearts')}]
 
     client = Client()
     summary = run_deep_proofread(Path(manifest['manifest_path']), initial_cache=path,

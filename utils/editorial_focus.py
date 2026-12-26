@@ -184,6 +184,7 @@ def review_coverage(mode: str, cells: int, proof: dict, *, requested_policy: str
           or type(independent) is not int or not 0 <= independent <= reviewed <= cells
           or not reviewed or (mode == "full" and reviewed != cells)
           or proof.get("audit_policy") not in {"all", "risk_tiered"}
+          or (proof.get("audit_policy") == "all" and proof.get("audit_auto_accepted_low_risk_cells", 0) != 0)
           or (requested_policy is not None and proof["audit_policy"] != requested_policy)
           or ((mode == "sampled" or proof["audit_policy"] == "all") and independent != reviewed)):
         reviewed = independent = None

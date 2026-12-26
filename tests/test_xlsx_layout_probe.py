@@ -26,7 +26,8 @@ class ExcelLayoutProbeTests(unittest.TestCase):
                 return [{'review_key': r['review_key'], 'lang': 'EN', 'status': 'KEEP'} for r in rows]
 
             def audit_batch(self, rows):
-                return [{'review_key': r['review_key'], 'lang': 'EN', 'decision': 'ACCEPT'} for r in rows]
+                return [{'review_key': r['review_key'], 'lang': 'EN', 'decision': 'ACCEPT',
+                         'reason': 'Ult fits the badge.'} for r in rows]
 
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -42,6 +43,7 @@ class ExcelLayoutProbeTests(unittest.TestCase):
                                   translation_client=offline, reviewer=offline, auditor=offline)
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(main(['verify-excel', '--manifest', str(result.manifest)]), 0)
+                self.assertEqual(main(['verify-standard', '--manifest', str(result.manifest)]), 0)
             receipt = json.loads((result.manifest.parent / 'native_excel_acceptance.json').read_text(encoding='utf8'))
             summary_path = result.manifest.parent / 'deep_proofread' / 'proofread_apply_summary.json'
             summary = json.loads(summary_path.read_text(encoding='utf8'))

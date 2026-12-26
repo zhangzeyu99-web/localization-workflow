@@ -168,10 +168,10 @@ git log -1 --date=iso --pretty=format:"%h %ad %s"
 
 | 任务类型 | 默认入口 | 说明 |
 | --- | --- | --- |
-| 普通 `xlsx/csv` 语言表 | `workspace_runner.py`、`process_language.py`、`scripts/run_translation_harness.py`、`scripts/run_quality_harness.py` | 用于语言表、UI 表、系统提示表、邮件表、问卷表 |
-| 目标列为空或近乎全空 | `scripts/run_translation_harness.py` | 先生成 workpack，主 agent 用 AI 模型能力填 response，再严格回填和 QA |
-| 公告 DOCX | `scripts/run_announcement_docx_harness.py` | 固定走 `inspect/stage/prepare/import-ai/apply/deliver` 检索式中转表流程 |
-| 大文本多语言包 V2 | `scripts/run_large_text_multilingual_runner.py run` | 一键执行只读分包、历史复用、唯一文本 API 翻译、缓存 QA、可选深校审计、精确写回、读回和 retro |
+| 常规语言表（含小单、版本更新、已有稿） | `scripts/run_large_text_multilingual_runner.py run` | V2 支持范围内按目标格分流：空格新译、已有稿送校，默认 `full/all`，验收后精确写回并读回 |
+| 普通入口或明确仅基础 QA | `workspace_runner.py`、`process_language.py`、`scripts/run_quality_harness.py` | 载体需走普通入口时仍按默认两轮审校；仅用户明确减项才缩小覆盖 |
+| 空译识别与普通入口补译 | `scripts/run_translation_harness.py` | 按实际目标状态保护已有译文；生成和导入响应不代替两轮审校 |
+| 公告 DOCX | `scripts/run_announcement_docx_harness.py` | 沿用检索式中转表流程，按语种、段落核实两轮覆盖及成品读回 |
 | 术语表翻译/校对 | 本仓库术语 QA 规则和质量 harness | 只保留主译，不写 `A / B`；正文允许按语境用自然变体 |
 | 飞书回填 | `lark-cli` | 先解析真实 sheet token，写入后必须 readback |
 
@@ -210,7 +210,7 @@ python scripts/run_history_lookup.py `
   --output "<任务目录>\history_exact_lookup.json"
 ```
 
-该入口不修改任何 workbook。完整历史审计仍只在用户明确要求，或任务进入大文本 V2 时执行。
+该入口不修改任何 workbook。小单即使使用 V2 全量翻校，仍只查本批完整句；不因选用 V2 自动扩大为全量历史审计。
 
 ## 基础 QA 必做
 
@@ -234,19 +234,12 @@ python scripts/run_history_lookup.py `
 
 同批姓名提取入口为 `scripts/run_approved_name_snapshot.py`（显式行号、来源哈希、冲突阻断）；其 JSON 输出可直接作为大文本 `--term-base`。深校自动补充显式场景中的源文及当前目标话轮；对白接受修改必须附语义复述与主客体/语气检查。模型仍可能误判，`utils/semantic_regression.py` 的窄范围已知误译规则同时约束审计和 cache-lint；新规则必须带反例与正确对照。
 
-默认不启用深度逐句校对；只有用户明确说以下表达时才启用：
-
-- `深校`
-- `逐句校对`
-- `逐行校对`
-- `完整校对`
-- `全量审校`
-- `LQA`
+标准增强翻校是常规翻译的深校基准。小单、语言表、版本更新、公告、已有稿送校和翻译回填均适用；“速速”“加急”或未写“深度”不减审。KEEP 也须全量逐句首校和独立全量二审，再做风险重点复核及正式读回。旧稿不重译，复用同版本有效证据，只补缺项。非翻译和仅转接不触发；仅当用户明确只做基础或限定审校范围时减项。先看稿不等于少审，用户确认前不外发、不回填。V2 每批 verify-excel 后执行 `verify-standard --manifest <清单>`，缺证据不交付，合并后新改格补验，不把原生通过当作项目发布授权。
 
 深校规则：
 
 - 深校必须检查漏译、误译、术语漂移、游戏/UI 语境、自然度、数字/日期/单位/范围保留和同类句式一致性。
-- 普通 CLI/translation harness/公告入口明确深校时，可按目标语言分配 reviewer subagent，由主 agent 二次纠偏；V2 则统一 API reviewer 与独立 API auditor，不启动或回退 Codex subagent。
+- 普通 CLI、translation harness 和公告按本次目标逐句首校、独立二审。是否可按语种分配 reviewer subagent 仍按 `AGENTS.md` 的授权规则判断；V2 统一使用 API reviewer 与独立 API auditor，不启动或回退 Codex subagent。
 - 两种入口的模型都只输出建议或审计裁决，不直接写最终 workbook/docx；主控校验后独占写回，不得多个 agent 同时写同一交付文件。
 - 主 agent 负责核对审校覆盖、合并已验收结果、回填和结构 QA，并记录建议数、纠偏回退数和最终保留修改数。
 - 初审和二审缓存按语言及实际输入逐格复用，不清空既有缓存；改批大小不重跑已完成审计，无关语种修改不牵连其他语言。当前译文、关联话轮、源文、英语参考和术语约束仍绑定缓存，二审还绑定建议及理由；旧格式只按可验证原批次升级。共享场景只改变传输表示，不减少语境或完整深校范围，详见 V2 性能策略。
@@ -261,7 +254,7 @@ python scripts/run_history_lookup.py `
 1. 先加载当前项目最新术语表和用户覆盖规则，再定向检索已验收历史交付；精确历史完整句可优先复用，但与当前用户要求或最新术语冲突时必须调整，精确术语优先于模型补译。
 2. 历史译文和术语主译只是初始约束，深校时仍要检查语义、语境和自然度，不得因“已有译文”跳过审校。
 3. 按 `源文 + 参考文本 + 必要语境` 生成唯一文本；重复行只审校一次，主线程按稳定键扩展回全部源行，并检查重复项最终译文一致。
-4. 普通入口由 reviewer subagent 按语言输出建议、主 agent 二审；V2 由 API reviewer/auditor 独立执行。两者均须通过主控验收，禁止把未审计建议直接写入 workbook。
+4. 普通入口的 reviewer 提建议，主 agent 独立二审；V2 由 API reviewer/auditor 独立执行。两者均须通过主控验收，禁止把未审计建议直接写入 workbook。
 5. `QA摘要.xlsx` 至少记录源行数、唯一文本数、填入单元格数、各语言审校数、模型建议数、纠偏回退数、最终修改数、各语言修改数和 hard blocker 数。
 6. 最终读回不仅检查非空，还要检查源列未改、品牌/数字/占位符保留、中文残留、重复项冲突和交付目录内容；可用 Excel 原生只读打开再做一次客户端可用性验证。
 
@@ -299,18 +292,13 @@ python scripts\run_announcement_docx_harness.py deliver --input-dir "<task_dir>"
 
 ## 大文本多语言包 V2 执行流程
 
-命中任一条件即使用 V2：
-
-- 目标语言超过 4 个。
-- 多 workbook 交付。
-- 唯一文本超过 5,000 条。
-- 用户明确要求全量逐句校对、深度校对或完整多语言审校。
+常规语言表使用 V2 不设规模门槛，也无需用户另说“深校”。按上文入口表选择载体；常规单即使改用专用或普通入口，仍须有全量首校和独立全量二审证据。
 
 执行前必须读取 `docs/LARGE_TEXT_MULTILINGUAL_WORKFLOW_V2.md`，并确认当前分支包含 `docs/WORKFLOW_OPTIMIZATION_LOG.md` 中对应的 `validated` 版本。
 
 ### 一键执行入口
 
-下例为新译（默认 `--task-mode translate`），要求本次目标格为空。已有译文深校沿用参数并加 `--task-mode review`，保留当前译文，默认 full；空译在 API 前报告后按已授权补译范围分流。不为适配新译入口清空目标列。只有基础 QA 的已有译文仍用普通 CLI。
+下例为新译（默认 `--task-mode translate`），要求本次目标格为空。已有译文深校沿用参数并加 `--task-mode review`，保留当前译文，默认 full；空译在 API 前报告后按已授权补译范围分流。不为适配新译入口清空目标列。用户明确只做已有稿基础 QA 时走普通 CLI。
 
 ```powershell
 python scripts\run_large_text_multilingual_runner.py run `
@@ -321,10 +309,10 @@ python scripts\run_large_text_multilingual_runner.py run `
   --target-langs "EN,IDN,DE,FR,ES,PT,RU,IT,TR,TH" `
   --task-dir "<任务目录>" `
   --relay-config "<relay-api-config.json>" `
-  --proofread-mode full
+  --proofread-mode full --audit-policy all
 ```
 
-`--input` 和 `--history-dir` 可以重复传入。未明确要求逐句/深度校对时使用 `--proofread-mode basic`；明确要求时使用 `full`，不得把基础 QA 说成逐句审校。
+`--input` 和 `--history-dir` 可以重复传入。正常单使用 `--proofread-mode full --audit-policy all`；仅用户明确减项时例外。
 
 只对空目标格新译做只读抽取和规模预检、不调用 API；已有译文 review 不走此 prepare-pack：
 
@@ -344,7 +332,7 @@ python scripts\run_large_text_multilingual_runner.py prepare-pack `
 3. **API 初译**：translate 只使用配置的 OpenAI-compatible 中转 API，review 跳过初译；不使用 Google/外部机翻或自动回退 Codex。JSON 或含 3 个以上技术标签的中文行由程序拆成纯文本槽，模型不接触结构，程序原位重建；只在明确体积限制或输出截断时拆包，网络故障不递归拆包。
 4. **断点续跑**：翻译 checkpoint 按模型、供应端、目标语言和 prompt 版本隔离；审校 checkpoint 按 reviewer/auditor 身份隔离，并按语言局部实际输入逐格复用。审校响应仅重试失败项并反馈错误，成功项即时保存；调整深校批大小后只补缺失项，不整包重译或重审。
 5. **缓存级 QA**：写 workbook 前先仅对含中文残留的失败单元格做确定性修复（该行命中术语、章节序号），再执行 `cache-lint`；空译文、中文残留、未请求语言、占位符/标签/数字丢失、JSON 整格解析/路径/固定值漂移和强术语遗漏的 hard blocker 必须为 0。JSON 门禁同样约束初译、KEEP/FIX、二审和旧缓存；REVERT 校验实际回退的 `current`，不得恢复无效原稿。成品回读仍执行同一结构门禁，不能用 token 数量相同或回读相等代替可解析性。已通过单元格不得重译。
-6. **深校审计**：只有用户明确触发时执行，review 默认 full。`sampled` 审全部高风险唯一文本和稳定抽取的 10% 低风险唯一文本，`full` 审全部唯一文本；API reviewer 输出 `KEEP/FIX` 建议，独立 API auditor 二审；结构化行只审纯文本槽，主控校验后按原结构回填并执行 `cache-lint`。
+6. **深校审计**：新译与已有稿默认 full/all。API reviewer 输出 `KEEP/FIX` 建议，独立 API auditor 全审；结构化行只审纯文本槽，主控校验后按原结构回填并执行 `cache-lint`。明确获准才可抽检。
 7. **精确写回**：`apply-dry-run` 通过后，只修改目标单元格；写回必须同时核对文件、sheet、ID/key、行号和源文，保留原 worksheet 命名空间和样式。
 8. **交付读回**：普通模式打开成品、检查样式索引，再把每个目标单元格与最终缓存逐格比对；不能只检查“非空”。最后生成 retro 指标。
 
@@ -424,7 +412,7 @@ https://github.com/zhangzeyu99-web/localization-workflow
 5. 找到术语表/brief/历史交付后，选择合适入口执行。
 
 常见入口：
-- 普通 xlsx/csv：workspace_runner.py / process_language.py / scripts/run_translation_harness.py / scripts/run_quality_harness.py
+- 常规语言表：V2 支持时默认 full/all。普通入口按实际载体使用 workspace_runner.py / process_language.py / scripts/run_translation_harness.py / scripts/run_quality_harness.py，不因此减审。
 - 公告 DOCX：scripts/run_announcement_docx_harness.py
 - 大文本多语言包：scripts/run_large_text_multilingual_runner.py + run_large_text_multilingual_gate.py + run_large_text_multilingual_retro.py
 - 飞书回填：lark-cli，写入后必须 readback
@@ -437,7 +425,7 @@ https://github.com/zhangzeyu99-web/localization-workflow
 
 QA 规则：
 - 所有任务默认做基础 QA：源行/ID 对齐、目标列完整、未请求语言列不改、占位符/变量/标签/换行/数字/日期/范围保留、无中文残留、术语命中检查、成品读回。
-- 只有用户明确说“深校/逐句/逐行/完整校对/LQA”时，才做深度逐句校对。
+- 标准增强是常规深校基准：全量逐句首校、独立全量二审（含 KEEP）。加急不减审，风险复核不替代二审；按用途精简表达，保留必要动作、条件、数量和语气。
 - 未做深校时不能声称“逐句校对完成”。
 - 深校有修改时汇报修改数量，必要时输出修改清单。
 

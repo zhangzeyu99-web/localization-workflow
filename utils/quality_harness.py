@@ -391,7 +391,7 @@ def scan_workbook(
                 name_type = resolve_name_type(source, name_type_lookup)
                 text_type = declared_type(row, types)
                 row_issues = check_row(row_id, source, target, lang=lang, punctuation_mode=punctuation_mode,
-                                       text_type=text_type or name_type)
+                                       text_type=text_type or name_type, term_lookup=strong_term_lookup)
                 row_issues.extend(_check_ui_length(row_id, source, target, lang, text_type))
                 if name_type:
                     row_issues.extend(
@@ -531,7 +531,7 @@ def _is_continuation_leading_lowercase(row: dict, prev_record: dict | None) -> b
 def scan_cache_surface(rows: list[dict], target_langs: list[str]) -> dict:
     """Run existing surface/series rules before XLSX export, never replace final QA."""
     from collections import defaultdict
-    from utils.large_text_multilingual_gate import row_translation, source_text
+    from utils.large_text_multilingual_gate import _term_hits, row_translation, source_text
 
     result = HarnessResult(passed=True)
     fail_set = DEFAULT_HARD_ISSUES | GROUP_HARD_ISSUES
@@ -550,7 +550,16 @@ def scan_cache_surface(rows: list[dict], target_langs: list[str]) -> dict:
             sheet_records.append(record)
             result.rows_scanned += 1
             text_type = _extract_row_text_type(row)
-            issues = check_readability(record['id'], source, target, lang=lang, text_type=text_type)
+            terms = {
+                hit['source']: {'primary': hit['translations'].get('EN'),
+                                'category': hit.get('category')}
+                for hit in _term_hits(row)
+                if isinstance(hit.get('translations'), dict) and hit.get('source')
+                and (hit.get('required') or hit.get('strict'))
+                and 'EN' not in (hit.get('ambiguous_languages') or ())
+            } if lang == 'en' else None
+            issues = check_readability(record['id'], source, target, lang=lang, text_type=text_type,
+                                       term_lookup=terms)
             issues += _check_ui_length(record['id'], source, target, lang, text_type)
             issues += _check_surface_regressions(record['id'], source, target, lang)
             if any(issue.check_type == 'internal_token_leak' for issue in issues):
