@@ -1,13 +1,16 @@
 """Advisory review routing, not permission to rewrite a target or to call a model."""
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 import re
 
 from utils.localization_quality_policy import purpose_fields, requires_name_semantic_check
-from utils.localization_tradeoffs import check_redundancy, compact_budget, copy_role
+from utils.localization_tradeoffs import (
+    check_redundancy, compact_budget, copy_role, is_compact_copy, needs_expansion_review,
+    possible_short_ui, validate_new_expansion, validate_review_length,
+)
 from utils.semantic_constraints import gameplay_facts, has_prohibition, is_ability_request
-from utils.ui_length_checker import assess_ui_length
+from utils.ui_length_checker import assess_ui_length, visible_text_length
 
 
 _ACTION_RISK = re.compile(
@@ -64,6 +67,7 @@ def focus_reasons(row: dict) -> list[str]:
             re.search(r"[\r\n]|\\n", str(t or "")) for t in (source, *targets.values())):
         reasons.append("long_or_multiline")
     if role in {"badge", "control", "name", "counter", "title", "general"}:
+        ui_hint = row.get("is_ui") or (role == "general" and possible_short_ui(row))
         for lang, target in targets.items():
             if not lang or not target:
                 continue
@@ -74,18 +78,90 @@ def focus_reasons(row: dict) -> list[str]:
                 limit = compact_budget(row, lang, target)
             if limit and limit.policy != "exempt" and limit.overflow:
                 reasons.append(f"length:{lang}")
-            if check_redundancy(role, target, is_ui=row.get("is_ui")):
+            if check_redundancy(role, target, is_ui=ui_hint):
                 reasons.append(f"check_redundancy:{lang}")
     return reasons
+
+
+def compare_basic_drafts(drafts: list[dict], revised: list[dict], languages: list[str]) -> dict:
+    """Bind post-translation edits to the exact source and draft, never the business ID alone."""
+    originals = {row["key"]: row for row in drafts}
+    if len(originals) != len(drafts) or len(drafts) != len(revised):
+        raise ValueError("Ambiguous or incomplete basic draft comparison")
+    binding = ("source_file", "sheet", "row", "id", "cn", "source_mode", "translation_source", "reference_en",
+               "text_type", "context", "copy_role", "name_type", "reference_en_status")
+    checks = []
+    for row in revised:
+        original = originals.pop(row["key"], None)
+        if original is None or any(original.get(k) != row.get(k) for k in binding):
+            raise ValueError(f"Basic draft source mismatch: {row['key']}")
+        for lang in languages:
+            before = original["translations"][lang]
+            after = row["translations"][lang]
+            if before != after:
+                validate_review_length(original, lang, before, after)
+            if not needs_expansion_review(original, before, after):
+                continue
+            check = {"key": row["key"], "lang": lang, "before": before, "after": after,
+                     "visible_delta": visible_text_length(after) - visible_text_length(before),
+                     "raw_delta": len(after) - len(before)}
+            receipt = (row.get("expansion_reviews") or {}).get(lang) or {}
+            if receipt.get("before") != before or receipt.get("after") != after:
+                check["status"] = "needs_reason" if is_compact_copy(original) else "advisory"
+            else:
+                check["reason"] = receipt.get("reason", "")
+                try:
+                    validate_new_expansion({**original, "current": before},
+                                           {"final": after, "reason": check["reason"]}, "audit")
+                except ValueError as exc:
+                    check.update(status="needs_reason", detail=str(exc))
+                else:
+                    check["status"] = "reason_recorded" if is_compact_copy(original) else "advisory"
+            checks.append(check)
+    return {"rows": len(revised), "checks": checks,
+            "unresolved": sum(c["status"] == "needs_reason" for c in checks)}
+
+
+_SKILL_LABEL = re.compile(
+    r"([\u3400-\u9fff]{2,8}?)(?:普攻|英雄碎片|内政技能|(?:被动|必杀)(?:技|测试|强化必杀|替换必杀|点燃|自疗|附加效果|基础属性效果)?)"
+)
+_ACTOR_PATTERNS = {
+    "en": re.compile(r"(.{2,48}?)(?:\s+|:\s*)(?:Basic Attack|Hero Shards?|Passive|Ultimate|Administration Skill)\b.*", re.I),
+    "idn": re.compile(r"(?:(?:Tes|Uji) )?(?:Pasif|Ultimate|(?:Jurus )?Pamungkas|Serangan Biasa|Pecahan Pahlawan) "
+                      r"([^:]{2,48})(?::.*)?", re.I),
+}
+
+
+def _actor_variants(rows: list[dict]) -> dict[int, list[str]]:
+    """Advisory only: a skill family can share a character even when its full labels differ."""
+    families = defaultdict(dict)
+    for index, row in enumerate(rows):
+        match = _SKILL_LABEL.fullmatch(str(row.get("cn") or "").strip())
+        if not match or row.get("source_mode") == "en" or copy_role(row) in {"story", "profile", "notice"}:
+            continue
+        for language, target in (row.get("translations") or {}).items():
+            lang = str(language).lower().replace("_", "-").split("-")[0]
+            pattern = _ACTOR_PATTERNS.get("idn" if lang == "id" else lang)
+            if pattern and (actor := pattern.fullmatch(str(target or "").strip())):
+                scope = (row.get("source_file"), row.get("sheet"), match[1], language)
+                name = actor[1].strip().casefold()
+                families[scope][index] = re.sub(r"['’]s$", "", name) if lang == "en" else name
+    flags = defaultdict(list)
+    for (_, _, name, lang), candidates in families.items():
+        if len(set(candidates.values())) > 1:
+            for index in candidates:
+                flags[index].append(f"check_actor:{lang}:{name}")
+    return flags
 
 
 def focus_plan(rows: list[dict]) -> dict:
     """A local checklist only. Keep physical coordinates even for duplicated business IDs."""
     flagged, ordinary = [], []
     reasons = Counter()
-    for row in rows:
+    variants = _actor_variants(rows)
+    for index, row in enumerate(rows):
         item = {key: row[key] for key in ("source_file", "sheet", "row", "id", "key") if key in row}
-        item["reasons"] = focus_reasons(row)
+        item["reasons"] = focus_reasons(row) + variants.get(index, [])
         reasons.update(item["reasons"])
         (flagged if item["reasons"] else ordinary).append(item)
     sample = ordinary[::10]

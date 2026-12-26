@@ -67,3 +67,9 @@
 | 判断净效果 | [独立评估](INDEPENDENT_TRANSLATION_QUALITY_EVALUATION.md) · [短译与缩写](readability-abbreviation-gate.md) · [对白规范](DIALOGUE_TRANSLATION_REQUIREMENTS.md) · [既有稿回收](NATIVE_REVIEW_BASELINE_WORKFLOW.md) · [耗时和用量](RELAY_EFFICIENCY_AND_REPORTING.md) |
 
 沿用既有离线判定：正确稿应保留（KEEP），明确缺陷应修（FIX），存在多种合适译法时比较（COMPARE），证据不足保留原串待决（HOLD）。不把“和参考答案字面不同”直接算错。项目实单、原译和验收回执仅在本机保存。
+
+## 校后增字和跨行检查
+
+- 普通校对保留输入稿，复检在修订稿上判断，导出时按原目标列对照。短 UI 仅为统一句式而变长时不自动改写。报告中的“已修改”和“需确认”可重叠，后者不表示已通过。
+- V2 基础校对如在初译后另行组装修订稿，保留同任务原始 `initial_cache.jsonl`，不要原地覆盖。把修订稿交回原流程；相同来源和行键逐语比较。明确短用途的增字须在修订行的 `expansion_reviews` 按语言记录 `before`、`after`、`reason`，理由同深校（`meaning:`、`grammar:`、`term:`、`format:` 后写具体缺陷）。检查 `basic_expansions.json`，有未决不交付。缺少独立初稿时不得宣称零增字。
+- 用途缺失的短句只提示比较，不强设按钮上限。英、印尼语技能名出现 `check_actor` 时，对照角色显示名、技能标题及其正文引用；同一中文不保证同一对象，不能按出现次数批量替换。长度增减不等于屏幕宽度，未上机时分开表述。

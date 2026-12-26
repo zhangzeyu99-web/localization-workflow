@@ -4,13 +4,13 @@ from __future__ import annotations
 import json
 import time
 from collections import Counter
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from openpyxl import Workbook
-from utils.editorial_focus import focus_plan, review_coverage
+from utils.editorial_focus import compare_basic_drafts, focus_plan, review_coverage
 
 from utils.large_text_multilingual_executor import (
     ExecutionSummary,
@@ -390,13 +390,27 @@ def _run_pipeline(
         )
 
     residue_report_path = work_dir / "local_residue_repairs.json"
+    draft_path = work_dir / "initial_cache.jsonl"
+    basic = proofread_mode == "basic"
+    if basic and not draft_path.is_file():
+        raise ValueError("Missing initial_cache.jsonl for basic draft comparison")
+    separate_repairs = basic and draft_path.resolve() == Path(translation.cache_jsonl).resolve()
+    repaired = work_dir / "basic_repaired.jsonl" if separate_repairs else None
     residue_report = repair_cache_residue(
         translation.cache_jsonl,
         target_langs=target_langs,
         report_path=residue_report_path,
+        output_path=repaired,
     )
+    if repaired and residue_report["changed_cells"]:
+        translation = replace(translation, cache_jsonl=repaired)
     manifest = load_manifest(manifest_path)
     manifest.setdefault("artifacts", {})["initial_cache"] = str(translation.cache_jsonl)
+    if basic:
+        manifest["artifacts"]["basic_draft"] = str(draft_path)
+        manifest["artifacts"].pop("basic_expansions", None)
+        if draft_path.resolve() != Path(translation.cache_jsonl).resolve():
+            manifest["artifacts"]["basic_expansions"] = str(work_dir / "basic_expansions.json")
     manifest.setdefault("artifacts", {})["local_residue_repairs"] = str(residue_report_path)
     manifest.setdefault("phase_metrics", {})["local_residue_repair"] = {
         "changed_cells": residue_report["changed_cells"]
@@ -422,6 +436,11 @@ def _run_pipeline(
         ]
         _write_json(initial_lint_path, {**result, **({"deferred_to_full_review": deferred} if deferred else {})})
         initial_rows = _read_jsonl(translation.cache_jsonl)
+        if basic and draft_path.resolve() != Path(translation.cache_jsonl).resolve():
+            growth = compare_basic_drafts(_read_jsonl(draft_path), initial_rows, target_langs)
+            _write_json(work_dir / "basic_expansions.json", growth)
+            if growth["unresolved"]:
+                raise ValueError("Longer compact copy needs a bound reason; see basic_expansions.json")
         plan = focus_plan(initial_rows)
         focus.update(risk_rows=plan["risk_rows"], spot_checks=plan["spot_checks"])
         _write_json(work_dir / "editorial_focus.json", plan)

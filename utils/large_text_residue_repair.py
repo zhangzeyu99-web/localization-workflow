@@ -125,6 +125,7 @@ def repair_cache_residue(
     *,
     target_langs: list[str],
     report_path: Path,
+    output_path: Path | None = None,
 ) -> dict[str, Any]:
     rows = _read_jsonl(cache_jsonl)
     changes: list[dict[str, Any]] = []
@@ -136,6 +137,12 @@ def repair_cache_residue(
             if after == before:
                 continue
             translations[lang] = after
+            if output_path is not None and reasons:
+                category = "term" if any(r.startswith("term:") for r in reasons) else "format"
+                row.setdefault("expansion_reviews", {})[lang] = {
+                    "before": before, "after": after,
+                    "reason": f"{category}: repair untranslated source ({', '.join(reasons)})",
+                }
             changes.append(
                 {
                     "key": row.get("key"),
@@ -147,7 +154,7 @@ def repair_cache_residue(
             )
         row["translations"] = translations
     if changes:
-        _write_jsonl(cache_jsonl, rows)
+        _write_jsonl(output_path or cache_jsonl, rows)
     report = {"changed_cells": len(changes), "changes": changes}
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     return report

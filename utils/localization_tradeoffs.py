@@ -7,7 +7,7 @@ from utils.localization_quality_policy import purpose_fields, requires_narrative
 from utils.readability_checker import TEXT_TYPE_HEADERS
 from utils.semantic_constraints import gameplay_facts, is_ability_request
 from utils.ui_detector import is_ui_text
-from utils.ui_length_checker import assess_ui_length, visible_text_length
+from utils.ui_length_checker import assess_ui_length, is_short_text_candidate, visible_text_length
 
 
 _UI_TITLES = {"界面标题", "短标题", "ui标题", "ui 标题", "ui title", "ui_title", "compact title"}
@@ -118,6 +118,30 @@ def is_compact_copy(row: dict) -> bool:
     )
 
 
+def _fragment(row: dict) -> bool:
+    context = row.get("context")
+    return bool(":segment:" in str(row.get("review_key", "")) or row.get("segment_source_context") or (
+        isinstance(context, dict) and ("segment_context" in context or "segment_source_context" in context)))
+
+
+def possible_short_ui(row: dict) -> bool:
+    """Missing layout evidence permits a comparison, never a forced button budget."""
+    if row.get("source_mode") == "en" or _fragment(row) or copy_role(row) != "general":
+        return False
+    if split_purpose(purpose_fields(row)[1])[0] not in {"", "general", "ui", "language", "通用文本", "通用"}:
+        return False
+    src = str(row.get("cn") or row.get("source") or row.get("original") or "")
+    # An empty target scores highly in the translation-based UI classifier even for prose.
+    return bool(is_short_text_candidate(src, src) and re.search(r"[\u3400-\u9fff]", src)
+                and not re.search(r"[，。！!？?…；;]", src))
+
+
+def needs_expansion_review(row: dict, before: str, after: str) -> bool:
+    return bool(before and after and before != after and not _fragment(row)
+                and change_kind(before, after) == "expanded"
+                and (is_compact_copy(row) or possible_short_ui(row)))
+
+
 def transport_row(row: dict, stage: str = "", target_langs=()) -> dict:
     role = copy_role(row)
     context, value = purpose_fields(row)
@@ -126,7 +150,8 @@ def transport_row(row: dict, stage: str = "", target_langs=()) -> dict:
     if stage != "translate":
         drafts = (row.get("translations") or {}).values() if stage == "review" else (
             row.get("current") or row.get("translation"), row.get("suggested"))
-        if any(check_redundancy(role, draft, is_ui=row.get("is_ui")) for draft in drafts if isinstance(draft, str)):
+        ui_hint = row.get("is_ui") or (role == "general" and possible_short_ui(row))
+        if any(check_redundancy(role, draft, is_ui=ui_hint) for draft in drafts if isinstance(draft, str)):
             check = ("Test the action label without the tap instructions. Keep the gesture if it teaches how "
                      "to act; retain the object, scope and outcome.")
         elif row.get("source_mode") != "en" and is_ability_request(row.get("cn") or ""):
@@ -166,9 +191,7 @@ def ui_layout(row: dict) -> bool | None:
 def compact_budget(row: dict, lang: str, current: str | None):
     if row.get("source_mode") == "en" or not is_compact_copy(row):
         return None
-    context = row.get("context")
-    if ":segment:" in str(row.get("review_key", "")) or row.get("segment_source_context") or (
-            isinstance(context, dict) and ("segment_context" in context or "segment_source_context" in context)):
+    if _fragment(row):
         return None  # A single template fragment is not the complete control.
     source = str(row.get("cn") or row.get("source") or "")
     ui = ui_layout(row)
@@ -214,6 +237,10 @@ def role_payload(payload: dict, stage: str) -> tuple[dict, str]:
     rows = [transport_row(row, stage, payload.get("target_languages") or ()) for row in payload.get(field) or []]
     roles = [row.get("copy_role", "general") for row in rows]
     guide = role_guidance(roles)
+    if any(role == "general" and possible_short_ui(row) for role, row in zip(roles, rows)):
+        guide += (" For untyped short sources, check whether context supports a compact label. "
+                  "Keep good short wording; do not lengthen just for consistency. Do not impose a button "
+                  "limit on dialogue or instructions. Preserve conditions, state vs action and voice.")
     if any(row.get("editorial_check") for row in rows):
         guide += " editorial_check asks for a comparison, not a mandatory rewrite. Keep a good draft."
     if any(purpose_fields(row)[0].get("editorial_hint") for row in rows):
@@ -250,6 +277,15 @@ def change_kind(before: str, after: str) -> str:
     return "expanded" if delta > 0 else "shortened" if delta < 0 else "revised"
 
 
+_STYLE_ONLY = re.compile(
+    r"(?:(?:to )?(?:match|align with|consistent with|for consistency with) (?:the )?"
+    r"(?:other |another |adjacent |previous )+(?:\w+ ){0,3}(?:popups?|messages?|labels?|buttons?|copy|wording|rows?|strings?)"
+    r"(?: for (?:style|consistency|uniformity))?"
+    r"|(?:为了?|仅为)?(?:(?:与|和|跟)(?:另[一几]?处|其[他它]|相邻|上[一个条]?|同屏)|两处|多处|同屏)"
+    r"(?!.{0,28}(?:不一致|术语|核准|已确认|定名))[^，,；;。.!]{0,28}(?:统一|一致)"
+    r"|(?:为了?|仅为)?(?:保持一致|统一(?:风格|措辞|用词|文案|说法|语气)))[\s.!。]*", re.I)
+
+
 def validate_new_expansion(row: dict, response: dict, phase: str) -> None:
     """Require reasons on new decisions only; do not spend requests to reformat old receipts."""
     if phase == "review":
@@ -258,10 +294,14 @@ def validate_new_expansion(row: dict, response: dict, phase: str) -> None:
     else:
         before = row.get("current")
         after = response.get("final")
-    if not before or not after or before == after or not is_compact_copy(row):
+    if not before or not after or before == after or _fragment(row):
         return
     reason = str(response.get("reason") or "").strip()
     detail = re.sub(r"^(?:meaning|grammar|term|format)[:：]\s*", "", reason, flags=re.I)
+    if not is_compact_copy(row):
+        if needs_expansion_review(row, before, after) and _STYLE_ONLY.fullmatch(detail):
+            raise ValueError("Do not lengthen a possible short label solely for consistency.")
+        return
     vague = not re.search(r"[^\W_]", detail) or re.fullmatch(
         r"(?:(?:for |sounds? |more )?(?:ok|better|clearer|clarity|style|(?:more )?natural|literal completeness|"
         r"uniformity|polish|shorter|fewer words|brevity|conciseness|consistency)(?: for (?:the )?ui)?|"
@@ -271,6 +311,6 @@ def validate_new_expansion(row: dict, response: dict, phase: str) -> None:
         if vague and response.get("decision") != "ACCEPT":
             raise ValueError("Keep a good short target or state the concrete defect or reading benefit.")
         return
-    if vague or detail == reason:
+    if vague or detail == reason or _STYLE_ONLY.fullmatch(detail):
         raise ValueError("Longer compact copy: cite the original defect after meaning:, grammar:, term: or "
                          "format:, or preserve the original wording; do not expand for style.")

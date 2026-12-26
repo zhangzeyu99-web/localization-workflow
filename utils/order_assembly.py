@@ -11,6 +11,11 @@ from openpyxl import load_workbook
 
 from utils import large_text_multilingual_gate as gate
 from utils import xlsx_translation_writeback as xlsx
+from utils.editorial_focus import focus_plan
+from utils.localization_quality_policy import purpose_fields, source_context
+from utils.localization_tradeoffs import (
+    declared_type, needs_expansion_review, type_columns, validate_new_expansion, validate_review_length,
+)
 
 
 def cell_matrix(rows: list, languages: list, books: set[str]) -> dict:
@@ -59,7 +64,8 @@ def native_cache(path: Path, *, require_receipt: bool = False) -> tuple[list, li
     return rows, languages
 
 
-def assemble_rows(source: Path, languages: list[str], native: dict, edits: dict) -> tuple[list, dict]:
+def assemble_rows(source: Path, languages: list[str], native: dict, edits: dict, *,
+                  contexts: dict | None = None) -> tuple[list, dict]:
     """Map compact runs by ID + CN; never use run row numbers to address the original."""
     if not languages or len(set(languages)) != len(languages):
         raise ValueError("unique target languages required")
@@ -82,13 +88,14 @@ def assemble_rows(source: Path, languages: list[str], native: dict, edits: dict)
         if (key in changes or before == after or
                 not all(isinstance(x, str) and x.strip() for x in (before, after, reason))):
             raise ValueError(f"duplicate or incomplete edit: {key}")
-        changes[key] = cn, before, after
+        changes[key] = cn, before, after, reason
     book = load_workbook(source, read_only=True, data_only=False)
     try:
         if len(book.worksheets) != 1:
             raise ValueError("split assembly requires a single source sheet")
         sheet = book.worksheets[0]
         headers = xlsx._headers(sheet)
+        types = type_columns(headers)
         ids = [i for i, h in enumerate(headers) if h in {"id", "key", "索引id"}]
         if len(ids) != 1:
             raise ValueError("one business ID column required")
@@ -100,6 +107,7 @@ def assemble_rows(source: Path, languages: list[str], native: dict, edits: dict)
         book.close()
     rows, used, seen = [], set(), set()
     protected = Counter()
+    expansions = []
     revised = applied = 0
     for number, values in enumerate(grid[1:], 2):
         rid, cn = values[ids[0]], values[cn_col]
@@ -109,6 +117,15 @@ def assemble_rows(source: Path, languages: list[str], native: dict, edits: dict)
                 or not cn.strip() or cn.startswith("=") or str(rid).startswith("=")):
             raise ValueError(f"ambiguous source or ID: {title}!R{number}")
         seen.add(str(rid))
+        row = {"key": f"{source.name}::{title}::{rid}::{number}", "source_file": source.name,
+               "sheet": title, "row": number, "id": str(rid), "cn": cn}
+        if contexts is not None:
+            row["context"] = contexts.get((title, str(rid), cn), {})
+            if purpose := declared_type(values, types):
+                if row["context"].get("text_type") not in (None, "", purpose):
+                    raise ValueError(f"conflicting source and native contexts: {rid}")
+                row["text_type"] = purpose
+                row["context"] = {**row["context"], "text_type": purpose}
         result = {}
         for lang, col in targets.items():
             key = (source.name, title, str(rid), cn, lang)
@@ -124,10 +141,21 @@ def assemble_rows(source: Path, languages: list[str], native: dict, edits: dict)
                     raise ValueError(f"missing native translation: {rid}:{lang}")
                 used.add(key)
                 if edit:
-                    edit_cn, before, after = edit
+                    edit_cn, before, after, reason = edit
                     if edit_cn is not None and cn != edit_cn:
                         raise ValueError(f"edit source mismatch: {rid}:{lang}")
                     if value == before:
+                        # Only stage new decisions. Historical measurement must not rejudge old receipts.
+                        if contexts is not None:
+                            try:
+                                validate_review_length(row, lang, before, after)
+                                if needs_expansion_review(row, before, after):
+                                    validate_new_expansion({**row, "current": before},
+                                                           {"final": after, "reason": reason}, "audit")
+                                    expansions.append({"key": row["key"], "lang": lang, "reason": reason,
+                                                       "before": before, "after": after})
+                            except ValueError as exc:
+                                raise ValueError(f"Edit {rid}:{lang}: {exc}") from exc
                         value = after
                         revised += 1
                     elif value == after:
@@ -138,13 +166,13 @@ def assemble_rows(source: Path, languages: list[str], native: dict, edits: dict)
             if not value.strip() or xlsx.cell_text_issues(value):
                 raise ValueError(f"invalid translation: {rid}:{lang}")
             result[lang] = value
-        rows.append({"key": f"{source.name}::{title}::{rid}::{number}", "source_file": source.name,
-                     "sheet": title, "row": number, "id": str(rid), "cn": cn, "translations": result})
+        rows.append({**row, "translations": result})
     if not rows or not used or used != native.keys() or changes:
         raise ValueError("empty scope, unrelated native translations or unused edits")
     if "expected" in edits and grid != edits["expected"]:
         raise ValueError("assembled values differ from reviewed matrix")
     return rows, {"protected_by_language": dict(protected), "new_cells": len(used),
+                  "short_expansions": expansions,
                   "post_translation_edits": revised, "already_applied_edits": applied}
 
 
@@ -184,13 +212,17 @@ def stage_order(source: Path, manifests: list[Path], languages: list[str], work_
             if row.get("source_mode", "cn") not in {"cn", "cn+en"} or gate.unresolved_review_detail(row):
                 raise ValueError("unresolved review or non-CN native scope")
             key = (row["sheet"], str(row["id"]), row["cn"])
-            ctx = row.get("context") or {}
-            if key in contexts:
-                prior = contexts[key]
-                if (isinstance(prior, dict) and isinstance(ctx, dict)
-                        and any(prior.get(k) != ctx.get(k) for k in ("text_type", "screen", "locale"))):
+            ctx, kind = purpose_fields(row)
+            ctx = dict(ctx)
+            if kind and kind.casefold() not in {"language", "general", "ui", "通用", "通用文本"}:
+                ctx["text_type"] = kind
+            else:
+                ctx.pop("text_type", None)
+            prior = contexts.setdefault(key, {})
+            for field in ("text_type", "screen", "locale"):
+                if prior.get(field) and ctx.get(field) and prior[field] != ctx[field]:
                     raise ValueError(f"conflicting native contexts: {row['id']}")
-            contexts[key] = ctx
+            prior.update({k: v for k, v in ctx.items() if v or k not in prior})
     terms = _load_terms(term_base, languages)
     work_dir.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=work_dir.parent) as tmp:
@@ -198,10 +230,10 @@ def stage_order(source: Path, manifests: list[Path], languages: list[str], work_
         bound = stage / "source_binding" / name
         bound.parent.mkdir(parents=True)
         shutil.copyfile(source, bound)
-        rows, counts = assemble_rows(bound, languages, native, edits)
+        rows, counts = assemble_rows(bound, languages, native, edits, contexts=contexts)
         for row in rows:
-            ctx = contexts.get((row["sheet"], row["id"], row["cn"]), {})
-            row.update(context=ctx, term_hits=_term_hits(row["cn"], terms, context=ctx))
+            row["term_hits"] = _term_hits(row["cn"], terms, context=source_context(row))
+        write_json(stage / "editorial_focus.json", focus_plan(rows))
         cache = stage / "assembled.jsonl"
         _write_jsonl(cache, rows)
         lint = gate.cache_lint(cache, target_langs=languages, term_base=term_base)

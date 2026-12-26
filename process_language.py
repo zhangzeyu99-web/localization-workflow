@@ -41,6 +41,7 @@ from utils.process_language_review import (  # noqa: F401  (re-exported)
     RowId,
     RowState,
     _coerce_row_id,
+    _checked_row_ids,
     _run_chinese_residue_checks,
     _run_name_policy_checks,
     _run_pattern_checks,
@@ -119,11 +120,8 @@ def run_machine_review(
     if profile['source_lang'] != 'zh':
         print(f"       [预警] 源语言检测为 {profile['source_lang']}，术语和句式检查可能降级")
 
-    active_indexes = [
-        index
-        for index, row in pairs.iterrows()
-        if _coerce_row_id(row['id']) is not None
-    ]
+    row_ids = _checked_row_ids(df, col_map['id_col'])
+    active_indexes = [index for index, rid in zip(pairs.index, row_ids) if rid is not None]
     english_references, english_reference_status = collect_english_references(
         df,
         col_map,
@@ -141,8 +139,7 @@ def run_machine_review(
     states: dict[RowId, RowState] = {}
     types = type_columns(df.columns)
     skipped = 0
-    for pair_index, row in pairs.iterrows():
-        rid = _coerce_row_id(row['id'])
+    for rid, (pair_index, row) in zip(row_ids, pairs.iterrows()):
         if rid is None:
             skipped += 1
             continue

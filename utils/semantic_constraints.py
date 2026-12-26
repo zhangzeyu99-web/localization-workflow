@@ -135,8 +135,21 @@ def gameplay_facts(source: str) -> dict[str, str]:
 
 def _visible_facts(src: str) -> dict[str, str]:
     src = re.sub(r'%[sd]', ' ', src).strip()
+    facts = _core_facts(src)
+    if re.search(r'概率攻击\s*1\s*个随机额外目标', src):
+        facts['extra_target'] = 'one random extra target; proc chance alone does not imply random selection'
+    if window := re.search(r'(持续时间|[0-9]+\s*小时)内开始的(?:大世界)?采集', src):
+        facts['gathering'] = f'only gathering started within {window[1]}; not every gathering in progress'
+    return facts
+
+
+def _core_facts(src: str) -> dict[str, str]:
     if cap := _CAP.fullmatch(src):
         return {'purchase_period': cap[1]}
+    if src in {'已开启', '已关闭'}:
+        return {'state': 'enabled' if src == '已开启' else 'disabled'}
+    if re.fullmatch(r'不满足升星条件[。！!]?', src):
+        return {'promotion': 'requirements not met, not absence of requirements'}
     if re.fullmatch(r'(?:全部领取|领取全部)[!！]?', src):
         return {'claim': 'all, not a single claim'}
     if re.search(r'每日任务的?(?:第[一1]个|首个)宝箱', src) and not re.search(r'不|除外|以外|每个|所有', src):
@@ -215,6 +228,37 @@ _DAMAGE_REDUCTION_LABEL = {
 }
 
 
+def _condition_conflict(facts: dict, dst: str, lang: str) -> str:
+    """Reject known contrary readings, not unfamiliar synonyms."""
+    text = dst.strip().rstrip('!.。！').strip()
+    if 'state' in facts:
+        commands = {'tr': r'aç|kapat', 'pl': r'włącz|wyłącz', 'en': r'enable|disable|turn (?:on|off)'}
+        if lang in commands and re.fullmatch(commands[lang], text, re.I):
+            return f"Show the {facts['state']} state, not a command"
+        opposite = {'enabled': {'en': 'off|disabled', 'tr': 'kapalı', 'pl': 'wyłączon[aye]'},
+                    'disabled': {'en': 'on|enabled', 'tr': 'açık', 'pl': 'włączon[aye]'}}
+        pattern = opposite[facts['state']].get(lang)
+        if pattern and re.fullmatch(pattern, text, re.I):
+            return f"Reversed state: expected {facts['state']}"
+    if 'promotion' in facts and lang == 'pl' and re.fullmatch(r'brak wymagań (?:do )?awansu', text, re.I):
+        return facts['promotion']
+    if 'extra_target' in facts:
+        omitted = {'tr': (r'\b1 ek hedef\w*\b', r'rastgele|rastlantısal|tesadüf|gelişigüzel|rasgele'),
+                   'pl': (r'\b1 dodatkow\w* cel\w*\b', r'\blosow|wylosow|przypadkow|na chybił trafił')}
+        if lang in omitted:
+            target, random = omitted[lang]
+            if re.search(target, text, re.I) and not re.search(random, text, re.I):
+                return facts['extra_target']
+    if 'gathering' in facts:
+        continuous = {'tr': (r'(?:saat boyunca|etki süresince).{0,60}toplama hızı', r'başla|başlı|giriş'),
+                      'pl': (r'(?:przez \d+ godz|po użyciu).{0,60}tempo zbiorów', r'rozpocz|zacz|start|inicj')}
+        if lang in continuous:
+            rate, start = continuous[lang]
+            if re.search(rate, text, re.I) and not re.search(start, text, re.I):
+                return facts['gathering']
+    return ''
+
+
 def mechanic_issues(src: str, dst: str, lang: str, *, primary_en: str = "") -> list[tuple[str, str]]:
     """Visible text only; complex multi-clause conditions still need independent review."""
     lang = {'vn': 'vi', 'id': 'idn'}.get(lang, lang)
@@ -234,6 +278,8 @@ def mechanic_issues(src: str, dst: str, lang: str, *, primary_en: str = "") -> l
         bare = re.sub(r'%[ds]', ' ', dst).strip()
         if not found and re.fullmatch(rf'(?:{_BARE_LIMIT[lang]})?[\s:：/／×\d()（）]*', bare, re.I):
             return [('semantic_limit_period_missing', f'Standalone cap lost its qualifier: {period}')]
+    elif facts and (conflict := _condition_conflict(facts, dst, lang)):
+        return [('semantic_action_condition_missing', conflict)]
     elif facts and (issue := _reward_issue(facts, dst, lang)):
         return [issue]
     if lang == 'de' and re.fullmatch(r'(?:无法|不可|不能|禁止)购买[。！!]?', src.strip()):

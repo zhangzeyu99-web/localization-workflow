@@ -1476,6 +1476,7 @@ def run_deep_proofread(
                         (f"{signature}:segment:{i}", lang) in independent_keys for i in range(len(slots))
                     ))
                     values = {slot.slot_key: slot.target for slot in slots}
+                    growth_reasons = []
                     for index, slot in enumerate(slots):
                         review_key = f"{signature}:segment:{index}"
                         suggestion = suggestions_by_cell[(review_key, lang)]
@@ -1483,6 +1484,10 @@ def run_deep_proofread(
                         if decision["decision"] == "REVERT":
                             continue
                         values[slot.slot_key] = decision["final"] or suggestion["suggested"]
+                        if change_kind(slot.target, values[slot.slot_key]) == "expanded":
+                            if decision["decision"] == "ACCEPT":
+                                growth_reasons.append(suggestion["reason"])
+                            growth_reasons.append(decision["reason"])
                         reasons.append(suggestion["reason"])
                         audit_reasons.append(decision["reason"])
                     final_text = render_reviewed_target(target_template, slots, values)
@@ -1500,6 +1505,11 @@ def run_deep_proofread(
                 if signature in structured_signatures:
                     validate_review_length(row, lang, before, final_text)
                     validate_gameplay(row, lang, final_text)
+                    # A segment has no independent UI budget. Judge net growth on the rendered cell.
+                    if change_kind(before, final_text) == "expanded":
+                        for reason in growth_reasons:
+                            validate_new_expansion({**row, "current": before},
+                                                   {"final": final_text, "reason": reason}, "audit")
                 kind = change_kind(before, final_text)
                 copy_decisions.setdefault(role, Counter())[kind] += 1
                 if final_text != before:

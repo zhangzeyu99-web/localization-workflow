@@ -12,7 +12,8 @@ import tempfile
 
 import pandas as pd
 
-from utils.process_language_review import RowId, RowState, _coerce_row_id
+from utils.excel_reader import resolve_language_index
+from utils.process_language_review import RowId, RowState, _checked_row_ids
 from utils.editorial_focus import focus_plan
 from utils.term_checker import TERM_REVIEW_ISSUE_TYPES
 from utils.xlsx_translation_writeback import cell_text_issues, validate_xlsx
@@ -37,7 +38,9 @@ def _build_result_full(
     if note_col not in result.columns:
         result[note_col] = ''
 
-    normalized_ids = result[id_col].map(_coerce_row_id)
+    normalized_ids = _checked_row_ids(df, id_col)
+    source_col = col_map.get('original_col')
+    source_position = df.columns.get_loc(source_col) if source_col is not None else None
     trans_position = result.columns.get_loc(trans_col)
     note_position = result.columns.get_loc(note_col)
     for position, rid in enumerate(normalized_ids):
@@ -45,6 +48,9 @@ def _build_result_full(
         if not state:
             continue
         if state.fixed_translation != state.translation:
+            if (str(df.iat[position, trans_position]) != state.translation or
+                    (source_position is not None and str(df.iat[position, source_position]) != state.original)):
+                raise ValueError(f"Source or translation changed since review for ID {rid}")
             result.iat[position, trans_position] = state.fixed_translation
         if state.notes:
             result.iat[position, note_position] = '; '.join(state.notes)
@@ -186,7 +192,7 @@ def _build_report_sheets(
     total = len(states)
     auto_fixed = sum(1 for s in states.values() if s.fixed_translation != s.translation)
     human_review = sum(1 for s in states.values() if s.needs_human_review)
-    no_change = max(0, total - auto_fixed - human_review)
+    no_change = sum(s.fixed_translation == s.translation and not s.needs_human_review for s in states.values())
     ui_count = sum(1 for s in states.values() if s.is_ui)
     reviewed = ai_reviewed_ids or set()
     focus = focus_plan([
@@ -238,6 +244,7 @@ def _build_report_sheets(
         'romanized_name_residue': '译文中残留拼音或音译专名',
         'term_superstring_drift_candidate': '主译已出现，但名称片段可能残留旧修饰词，需结合语境复核',
         'ui_length_overflow': 'UI短文案长度超出预算',
+        'compact_expansion_review': '短文案增字，核对原稿与修订依据',
         'short_text_length_watch': '短文本长度偏长（软提示）',
         'skill_name_word_count_watch': '技能名超过两词/字符软预算，需结合含义和重名风险压缩',
         'location_name_compactness_watch': '地名核心词或字符偏长，需结合自然语序压缩',
@@ -282,7 +289,7 @@ def _build_report_sheets(
                 '原文': state.original,
                 '修改前': state.translation,
                 '修改后': state.fixed_translation,
-                '原因': '; '.join(state.notes) if state.notes else '需人工确认',
+                '原因': '; '.join(dict.fromkeys(filter(None, [*state.notes, state.human_review_reason]))) or '需人工确认',
                 '是否UI': '是' if state.is_ui else '否',
             })
     details_df = pd.DataFrame(detail_rows) if detail_rows else pd.DataFrame(
@@ -343,7 +350,7 @@ def write_outputs(
     input_path: str,
     lang: str = 'en',
     output_dir: str = './output',
-    lang_index: int = 0,
+    lang_index: int | None = None,
     term_lookup: dict | None = None,
     term_only_view: bool = False,
     ai_reviewed_ids: set[RowId] | None = None,
@@ -364,7 +371,7 @@ def write_outputs(
     source_name = Path(input_path).stem
     archive_dir = out / f"{source_name}_{lang}_{timestamp}"
 
-    full_df = _build_result_full(df, col_map, states, lang_index)
+    full_df = _build_result_full(df, col_map, states, resolve_language_index(col_map, lang, lang_index))
     review_df = _build_result_review(states, ai_reviewed_ids, ai_corrected_ids)
     term_only_df = _build_term_only_view(states, term_lookup) if term_only_view else None
     report_sheets = _build_report_sheets(states, groups, input_path, lang, ai_reviewed_ids)
@@ -395,14 +402,14 @@ def write_outputs(
     print(f"\n  -> {result_path}  (完整结果 + 需确认 {len(review_df)} 条)")
     if term_only_df is not None:
         print(f"  -> 术语行筛选: {len(term_only_df)} 条")
-    print(f"  -> {report_path}  (4 sheets)")
+    print(f"  -> {report_path}  ({len(report_sheets)} sheets)")
     print(f"  -> {archive_dir}/  (归档)")
 
     summary = {
         'total_processed': len(states),
         'auto_fixed': sum(1 for s in states.values() if s.fixed_translation != s.translation),
         'need_human_review': sum(1 for s in states.values() if s.needs_human_review),
-        'no_change': max(0, len(states) - sum(1 for s in states.values() if s.fixed_translation != s.translation) - sum(1 for s in states.values() if s.needs_human_review)),
+        'no_change': sum(s.fixed_translation == s.translation and not s.needs_human_review for s in states.values()),
         'ui_texts': sum(1 for s in states.values() if s.is_ui),
         'total_issues': sum(len(s.issues) for s in states.values()),
         'result_path': str(result_path),

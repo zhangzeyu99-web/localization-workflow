@@ -8,7 +8,7 @@ import re
 import pandas as pd
 
 from utils.variable_checker import CheckResult, check_all as check_variables
-from utils.localization_tradeoffs import ui_layout
+from utils.localization_tradeoffs import needs_expansion_review, ui_layout
 from utils.semantic_constraints import gameplay_issues
 from utils.term_checker import TERM_REVIEW_ISSUE_TYPES, check_term_hit, check_chinese_residue
 from utils.pattern_detector import detect_patterns
@@ -92,6 +92,20 @@ def _coerce_row_id(value) -> RowId | None:
     return text
 
 
+def _checked_row_ids(df, id_col) -> list[RowId | None]:
+    # A pandas numeric Series with gaps can round distinct integer IDs above 2**53.
+    ids = []
+    first = {}
+    for pos, value in enumerate(df[id_col]):
+        key = _coerce_row_id(value)
+        ids.append(key)
+        if key is not None:
+            prior = first.setdefault(key, pos)
+            if prior != pos and not df.iloc[prior].equals(df.iloc[pos]):
+                raise ValueError(f"Ambiguous duplicate ID {key}: rows differ in content or context")
+    return ids
+
+
 # ─────────────────────────────────────────────────────────────
 # Check phases
 # ─────────────────────────────────────────────────────────────
@@ -171,6 +185,12 @@ def _run_chinese_residue_checks(states: dict[RowId, RowState], lang: str):
             state.review_confidence = 0.5
 
 
+def _grows_short_copy(state: RowState, before: str, after: str) -> bool:
+    return needs_expansion_review(
+        {"cn": state.original, "source_mode": state.source_mode, "text_type": state.text_type,
+         "name_type": state.name_type, "is_ui": state.is_ui}, before, after)
+
+
 def _run_pattern_checks(states: dict[RowId, RowState], auto_fix: bool):
     rows = [
         {'id': s.row_id, 'original': s.original, 'translation': s.fixed_translation}
@@ -184,7 +204,8 @@ def _run_pattern_checks(states: dict[RowId, RowState], auto_fix: bool):
             continue
         state.issues.append(issue)
 
-        if auto_fix and issue.auto_fix and issue.confidence >= 0.7:
+        if (auto_fix and issue.auto_fix and issue.confidence >= 0.7
+                and not _grows_short_copy(state, state.fixed_translation, issue.auto_fix)):
             _safe_apply_fix(state, issue.auto_fix, f"句式统一: {issue.best_pattern[:50]}")
         elif issue.confidence >= 0.6:
             state.needs_human_review = True
@@ -250,6 +271,11 @@ def _run_readability_checks(states: dict[RowId, RowState], lang: str):
             lang=lang,
             text_type=state.text_type or state.name_type,
         )
+        if _grows_short_copy(state, state.translation, state.fixed_translation):
+            issues.insert(0, CheckResult(
+                state.row_id, 'compact_expansion_review', 'warning',
+                '短文案增字：复核是否补回必要语义、术语、语法或格式；仅统一措辞请保留原译。',
+                state.original, state.fixed_translation))
         if state.source_mode != 'en':
             issues.extend(CheckResult(state.row_id, kind, 'error', reason, state.original, state.fixed_translation)
                           for kind, reason in gameplay_issues(state.original, state.fixed_translation, lang))
@@ -310,7 +336,8 @@ def rerun_quality_review(
 
     refreshed: dict[RowId, RowState] = {}
     for row_id, state in states.items():
-        new_state = RowState(row_id, state.original, state.fixed_translation)
+        # Checks use the revised draft; the report and workbook still need the input baseline.
+        new_state = RowState(row_id, state.original, state.translation)
         new_state.fixed_translation = state.fixed_translation
         new_state.notes = list(state.notes)
         new_state.source_mode = state.source_mode

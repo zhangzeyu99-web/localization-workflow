@@ -188,6 +188,36 @@ def test_stage_order_is_local_and_keeps_existing_targets(tmp_path, monkeypatch):
         _checked_assembly(dest, dict(publication, preserved_existing_en=2), when, books, langs, native, final)
 
 
+def test_stage_order_rechecks_compact_edits_before_creating_candidate(tmp_path, monkeypatch):
+    source, rows, _ = _split(tmp_path)
+    dest = tmp_path / "_work" / "merged"
+    rows[0]["text_type"] = "按钮"
+    rows[2]["context"] = "language"
+    rows[0]["translations"]["EN"] = "Undo"
+    batches = {dest.parent / "en": (rows[:1], ["EN"]), dest.parent / "idn": (rows[1:], ["IDN"])}
+    monkeypatch.setattr(assembly, "native_cache", lambda path: batches[path])
+    monkeypatch.setattr("utils.xlsx_layout_probe.verify_excel_values",
+                        lambda paths: [{"normal_open": True, "cells": 15}])
+    path = tmp_path / "edits.json"
+    edit = dict(id=53, cn="取消", lang="EN", before="Undo", after="Cancel",
+                reason="meaning: match the other button")
+
+    def stage():
+        path.write_text(json.dumps({"changes": [edit]}), encoding="utf8")
+        return assembly.stage_order(source, list(batches), ["EN", "IDN"], dest, None, path)
+
+    with pytest.raises(ValueError, match="53:EN: Longer compact"):
+        stage()
+    batches = dict(reversed(list(batches.items())))
+    with pytest.raises(ValueError, match="53:EN: Longer compact"):
+        stage()
+    assert not dest.exists()
+    edit["reason"] = "meaning: cancel the operation, not undo the previous action"
+    result = stage()
+    assert result["short_expansions"][0]["after"] == "Cancel"
+    assert (dest / "editorial_focus.json").is_file()
+
+
 def test_input_changing_during_excel_readback_does_not_expose_candidate(tmp_path, monkeypatch):
     source, rows, _ = _split(tmp_path)
     dest = tmp_path / "_work" / "trial"
