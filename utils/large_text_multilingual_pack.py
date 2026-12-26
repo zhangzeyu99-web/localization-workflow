@@ -17,6 +17,7 @@ from utils.large_text_multilingual_gate import protected_tokens
 from utils.localization_tradeoffs import declared_type, type_columns
 from utils.localization_quality_policy import requires_narrative_review, split_purpose
 from utils.localization_context import add_scene_context, apply_feedback, context_columns, enrich_context
+from utils.project_ui_policy import bind_layout, load_ui_policy
 from utils.quality_harness_terms import (
     CHARACTER_NAME_CATEGORIES, TERM_CATEGORY_HEADERS, _split_term_variants, is_pending_term,
     name_category_from_note, term_enforcement_kind,
@@ -416,6 +417,7 @@ def prepare_pack(
     english_conflicts = 0
 
     for input_path in inputs:
+        ui_policy = load_ui_policy(input_path)
         workbook = load_workbook(input_path, read_only=True, data_only=False)
         try:
             for sheet in workbook.worksheets:
@@ -485,6 +487,10 @@ def prepare_pack(
                         if text_type:
                             row_context["text_type"] = text_type
                     row_context = enrich_context(row_context, source_text, purpose_columns, values)
+                    if ui_policy:
+                        screen_col = purpose_columns.get("screen")
+                        screen = values[screen_col] if screen_col is not None and screen_col < len(values) else None
+                        row_context = bind_layout(row_context, ui_policy, target_langs, screen)
                     if source_mode == "cn" or use_current_cn:
                         reference_en = ""
                         reference_status = "not_requested"
@@ -517,7 +523,8 @@ def prepare_pack(
                         seed_memory[source_text] = exact["translations"]
                         seed_origin = "glossary_exact"
                     elif (seedable and source_text in history and not term_hits and not text_type
-                          and not (isinstance(row_context, dict) and purpose_columns.keys() & row_context.keys())):
+                          and not (isinstance(row_context, dict) and
+                                   ("ui_layouts" in row_context or purpose_columns.keys() & row_context.keys()))):
                         seed_memory[source_text] = history[source_text]
                         seed_origin = "history"
                     else:

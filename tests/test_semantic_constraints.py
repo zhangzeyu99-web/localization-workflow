@@ -1,5 +1,73 @@
 import unittest
-from utils.semantic_constraints import semantic_constraint_issues
+from utils.semantic_constraints import gameplay_facts, gameplay_issues, semantic_constraint_issues, validate_gameplay
+
+
+class GameplayTriggerTests(unittest.TestCase):
+    def test_contrary_action_and_valid_paraphrase(self):
+        for source, lang, bad, good in [
+            ('完成订单，领取代币', 'en', 'Accept orders to get tokens.', 'Earn tokens by filling orders.'),
+            ('完成任务可获得徽章', 'es', 'Acepta misiones para ganar insignias.', 'Termina misiones y gana insignias.'),
+            ('每笔订单可得更多积分', 'en', 'More points per day!', 'More points for each order!'),
+            ('每单额外积分', 'de', 'Bonuspunkte nur bei der ersten Bestellung', 'Bonuspunkte je Bestellung'),
+            ('参与攻城可获得奖章', 'en', 'Earn medals by winning sieges.', 'Win medals by taking part in sieges.'),
+            ('抽奖前选择目标奖励', 'en', 'After spinning, pick your prize.', 'Pick a prize, then spin.'),
+            ('抽奖前从三种奖励中选取一项', 'en', 'After the first draw, choose a reward.', 'Pick before drawing.'),
+            ('每日可领奖一次', 'en', 'One claim per week.', 'Claim once a day.'),
+            ('此技能不可与其它技能同时生效', 'fr', "La compétence peut prendre effet en même temps que les autres.",
+             "La compétence ne s'active pas en même temps que les autres."),
+            ('本技能不能与其他技能同时生效', 'fr', "Cette compétence peut être active en même temps que les autres.",
+             "Cette compétence et les autres s'excluent mutuellement."),
+            ('剩余奖励一次性发放', 'en', 'Remaining rewards are issued one at a time.', 'Get the rest in one go.'),
+        ]:
+            with self.subTest(source=source, lang=lang):
+                self.assertTrue(gameplay_facts(source))
+                self.assertEqual([kind for kind, _ in gameplay_issues(source, bad, lang)],
+                                 ['semantic_action_condition_missing'])
+                self.assertFalse(semantic_constraint_issues(source, good, lang))
+
+    def test_chance_is_not_a_promise(self):
+        source = '通关后有机会获得<color=red>宝石</color>'
+        self.assertIn('chance', gameplay_facts(source))
+        for bad in ('Clear the stage to guarantee you win a gem.', 'You are guaranteed to get a gem.'):
+            with self.assertRaisesRegex(ValueError, 'semantic_reward_guarantee_changed'):
+                validate_gameplay({'cn': source}, 'EN', bad)
+            validate_gameplay({'cn': source, 'source_mode': 'en'}, 'EN', bad)
+            self.assertFalse(semantic_constraint_issues(source, bad, 'en', primary_en='Gem guaranteed'))
+        for good in ('A gem may drop.', 'You are not guaranteed to get a gem.',
+                     'A chance to win!', 'You are guaranteed to get a chance to win a gem.'):
+            self.assertFalse(gameplay_issues(source, good, 'en'))
+
+    def test_exchange_links_payment_to_selected_card(self):
+        source = '选择未拥有的卡牌并用万能卡兑换。'
+        self.assertIn('receive', gameplay_facts(source))
+        bad = 'Escolhe uma carta em falta e troca-a por um curinga.'
+        self.assertEqual(gameplay_issues(source, bad, 'pt-PT')[0][0], 'semantic_exchange_direction_changed')
+        for good in ('Escolhe uma carta em falta e dá um jóquer em troca.',
+                     'Podes trocar um curinga por qualquer carta em falta.'):
+            self.assertFalse(gameplay_issues(source, good, 'pt-PT'))
+
+    def test_same_words_in_a_different_role_are_not_conflicts(self):
+        for source, target, lang in [
+            ('参与攻城可获得奖章', 'You need not earn medals by winning sieges. Just join.', 'en'),
+            ('参与攻城并获胜可获得奖章', 'Earn medals by winning sieges.', 'en'),
+            ('参与攻城可获得奖章', 'Winning sieges is optional.', 'en'),
+            ('参与攻城可获得奖章', 'Earn medals not by winning sieges, but by taking part.', 'en'),
+            ('每个订单获得的积分翻倍', 'Double points per order, up to ten orders per day.', 'en'),
+            ('每单额外积分', 'Bonuspunkte nicht nur bei der ersten Bestellung', 'de'),
+            ('抽奖前选择奖励', 'After spinning, claim the prize you chose before spinning.', 'en'),
+            ('抽奖后选择奖励', 'After spinning, select your reward.', 'en'),
+            ('抽奖前不能选择奖励', 'After spinning, choose a prize.', 'en'),
+            ('抽奖前选择目标奖励', 'After spinning, pick the prize for the next round.', 'en'),
+            ('每日可领奖一次', 'One claim per day, seven per week.', 'en'),
+            ('该技能无法与其他技能同时生效', "Cette compétence ne peut pas faire effet en même temps que les autres.", 'fr'),
+            ('剩余奖励一次性发放', 'Remaining rewards arrive together. Spend them one at a time.', 'en'),
+            ('完成订单可得积分', 'Accept orders to start. Finish each for points.', 'en'),
+            ('完成订单可得积分', 'Accept orders to earn points upon completion.', 'en'),
+            ('完成任务可得积分', 'Acepta misiones para ganar puntos al completarlas.', 'es'),
+            ('必得一次抽奖机会', 'You are guaranteed to get a spin.', 'en'),
+        ]:
+            with self.subTest(target=target):
+                self.assertFalse(gameplay_issues(source, target, lang))
 
 
 class SemanticConstraintTests(unittest.TestCase):

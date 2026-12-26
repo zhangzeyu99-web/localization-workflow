@@ -23,8 +23,11 @@ from utils.excel_reader import get_text_pairs, read_language_file, resolve_langu
 from utils.language_config import SUPPORTED_TRANSLATION_LANGUAGES, normalize_language_code
 from utils.localization_quality_policy import QUALITY_POLICY_VERSION, localization_quality_policy, requires_name_semantic_check
 from utils.localization_tradeoffs import (
-    compact_budget, copy_role, declared_type, role_guidance, type_columns, validate_review_length,
+    compact_budget, comparison_fields, copy_role, declared_type, role_guidance, type_columns, validate_review_length,
 )
+from utils.editorial_signals import comparison_guide
+from utils.localization_context import context_columns
+from utils.project_ui_policy import bind_layout, load_ui_policy
 from utils.semantic_constraints import validate_gameplay
 from utils.name_policy import build_name_policy, resolve_name_type
 from utils.source_reference import (
@@ -135,6 +138,8 @@ def prepare_translation_harness(
 
     df, col_map = read_language_file(str(input_path))
     types = type_columns(df.columns)
+    policy = load_ui_policy(input_path)
+    screen_col = context_columns([str(col).strip().lower() for col in df.columns]).get("screen")
     resolved_lang_index = resolve_language_index(col_map, lang, lang_index)
     pairs = get_text_pairs(df, col_map, lang_index=resolved_lang_index)
     term_lookup = _load_term_base(str(term_base_path) if term_base_path else None, lang=lang)
@@ -181,6 +186,10 @@ def prepare_translation_harness(
         text_type = purpose or name_type or classify_text(source, current_target)
         typed = {"source": source, "text_type": text_type, "id": row_id, "source_mode": source_mode}
         role = copy_role(typed)
+        screen = df.loc[pair_index].values[screen_col] if screen_col is not None else None
+        checks = comparison_fields(dict(typed, translation_source=translation_source, lang=lang,
+                                        context=bind_layout({}, policy, [lang], screen),
+                                        current=current_target), role, "")
         ui_meta = _build_ui_length_meta(typed, current_target, lang)
         rows.append(
             {
@@ -202,7 +211,9 @@ def prepare_translation_harness(
                 "name_type": name_type,
                 "name_policy": name_policy,
                 "style_hint": style_hint,
-                "language_quality_policy": localization_quality_policy(lang) + role_guidance([role]),
+                **checks,
+                "language_quality_policy": (localization_quality_policy(lang) + role_guidance([role])
+                                            + comparison_guide([checks])),
                 "language_quality_policy_version": QUALITY_POLICY_VERSION,
                 "cache_hit": bool(cached_translation),
                 "cached_translation": cached_translation,

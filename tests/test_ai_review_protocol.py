@@ -151,6 +151,23 @@ class AIReviewProtocolTests(unittest.TestCase):
         self.assertEqual(corrections[0].row_id, 1)
         self.assertEqual(corrections[0].corrected_translation, "Updated translation")
 
+    def test_repeated_response_id_is_never_last_write_wins(self):
+        for strict, duplicate in ((True, "1 | KEEP"), (True, "01 | FIX | new"), (False, "1 | legacy")):
+            with self.subTest(duplicate=duplicate), self.assertRaisesRegex(ValueError, "Duplicate"):
+                parse_review_response("1 | KEEP\n" + duplicate, strict=strict)
+
+    def test_same_stage_duplicate_ids_do_not_partially_apply(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            states = {1: RowState(1, "source", "draft")}
+            write_review_files(root, [BatchInfo(1, 2, [1]), BatchInfo(2, 2, [1])], states,
+                               batch_type="main", lang="en", input_path="demo.xlsx", ai_scope="all")
+            for number in (1, 2):
+                (root / f"batch_{number}_response.txt").write_text("1 | FIX | new\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Duplicate"):
+                merge_review_batches(root, states)
+            self.assertEqual(states[1].fixed_translation, "draft")
+
     def test_merge_review_batches_applies_only_manifest_rows(self):
         with tempfile.TemporaryDirectory() as tmp:
             review_dir = Path(tmp)
@@ -209,6 +226,13 @@ class AIReviewProtocolTests(unittest.TestCase):
 
             with self.assertRaises(ValueError):
                 merge_review_batches(review_dir, states, batch_type="main", strict=True)
+            reviewed, _, _ = merge_review_batches(review_dir, states, strict=False)
+            self.assertEqual(reviewed, {1})
+            states[3] = RowState(3, "outside", "protected")
+            (review_dir / "batch_1_response.txt").write_text("3 | other\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "coverage"):
+                merge_review_batches(review_dir, states, strict=False)
+            self.assertEqual(states[3].fixed_translation, "protected")
 
     def test_merge_review_batches_rejects_dataset_drift(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -263,7 +287,7 @@ class AIReviewProtocolTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Input drift"):
                 merge_review_batches(review_dir, states, batch_type="main")
 
-    def test_write_response_templates_seeds_keep_lines_for_all_ids(self):
+    def test_write_response_templates_requires_an_explicit_decision_for_each_id(self):
         with tempfile.TemporaryDirectory() as tmp:
             review_dir = Path(tmp)
             states = {
@@ -287,9 +311,12 @@ class AIReviewProtocolTests(unittest.TestCase):
 
             self.assertEqual(created, 1)
             text = (review_dir / "batch_1_response.txt").read_text(encoding="utf-8")
-            self.assertEqual(text, "1 | KEEP\n2 | KEEP\n")
+            self.assertEqual(text, "1 |\n2 |\n")
+            with self.assertRaises(ValueError):
+                merge_review_batches(review_dir, states)
+            self.assertEqual(parse_review_response(text, strict=False), {})
 
-    def test_merge_review_batches_accepts_seeded_keep_templates(self):
+    def test_merge_review_batches_accepts_explicit_all_keep(self):
         with tempfile.TemporaryDirectory() as tmp:
             review_dir = Path(tmp)
             states = {
@@ -309,6 +336,12 @@ class AIReviewProtocolTests(unittest.TestCase):
                 ai_scope="all",
             )
             write_response_templates(review_dir, batch_type="main")
+            response = review_dir / "batch_1_response.txt"
+            response.write_text("1 | KEEP\n2 |\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                merge_review_batches(review_dir, states)
+            response.write_text("1 | KEEP\n2 | KEEP\n", encoding="utf-8")
+            self.assertEqual(write_response_templates(review_dir), 0)
 
             reviewed_ids, corrected_ids, summaries = merge_review_batches(review_dir, states, batch_type="main")
 
@@ -318,7 +351,7 @@ class AIReviewProtocolTests(unittest.TestCase):
             self.assertEqual(states[2].fixed_translation, "trans-2")
             self.assertEqual(len(summaries), 1)
 
-    def test_recheck_merge_can_ignore_drift_for_rows_already_corrected_in_main(self):
+    def test_recheck_cannot_replace_main_revision_using_old_input(self):
         with tempfile.TemporaryDirectory() as tmp:
             review_dir = Path(tmp)
             states = {
@@ -352,16 +385,21 @@ class AIReviewProtocolTests(unittest.TestCase):
                 "10 | FIX | better-10\n",
                 encoding="utf-8",
             )
-            (review_dir / "batch_recheck_1_response.txt").write_text(
-                "10 | KEEP\n",
-                encoding="utf-8",
-            )
-
             reviewed_ids, corrected_ids, _ = merge_review_batches(review_dir, states, batch_type="main")
             self.assertEqual(reviewed_ids, {10})
             self.assertEqual(corrected_ids, {10})
             self.assertEqual(states[10].fixed_translation, "better-10")
 
+            response = review_dir / "batch_recheck_1_response.txt"
+            response.write_text("10 | FIX | stale-10\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Input drift"):
+                merge_review_batches(review_dir, states, batch_type="recheck", ignore_fingerprint_for={10})
+            self.assertEqual(states[10].fixed_translation, "better-10")
+            response.write_text("10 | FIX | better-10\n", encoding="utf-8")
+            _, _, summaries = merge_review_batches(
+                review_dir, states, batch_type="recheck", ignore_fingerprint_for={10})
+            self.assertEqual(summaries[0]["modified"], 0)
+            response.write_text("10 | KEEP\n", encoding="utf-8")
             reviewed_ids, corrected_ids, _ = merge_review_batches(
                 review_dir,
                 states,
@@ -370,6 +408,11 @@ class AIReviewProtocolTests(unittest.TestCase):
             )
             self.assertEqual(reviewed_ids, {10})
             self.assertEqual(corrected_ids, set())
+            write_review_files(review_dir, recheck_batches, states, batch_type="recheck",
+                               lang="en", input_path="demo.xlsx", ai_scope="recheck_term_issues")
+            response.write_text("10 | FIX | current-10\n", encoding="utf-8")
+            merge_review_batches(review_dir, states, batch_type="recheck", ignore_fingerprint_for={10})
+            self.assertEqual(states[10].fixed_translation, "current-10")
 
 
 if __name__ == "__main__":

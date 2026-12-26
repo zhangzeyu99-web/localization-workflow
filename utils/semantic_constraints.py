@@ -38,6 +38,7 @@ GAMEPLAY_CHECKS = frozenset({
     'semantic_limit_period_changed', 'semantic_limit_period_missing', 'semantic_action_condition_missing',
     'semantic_reward_guarantee_changed', 'semantic_reward_selection_changed', 'semantic_card_eligibility_unverified',
     'semantic_opportunity_changed', 'semantic_exchange_direction_changed',
+    'semantic_price_changed',
 })
 
 _LIMIT_PERIODS = {
@@ -136,10 +137,32 @@ def gameplay_facts(source: str) -> dict[str, str]:
 def _visible_facts(src: str) -> dict[str, str]:
     src = re.sub(r'%[sd]', ' ', src).strip()
     facts = _core_facts(src)
+    if (re.match(r'^(?:现在|立即|限时|首次|首单|可用于|可|以)*(?:半价|五折)(?:购买|买入|订阅|续费|解锁)', src)
+            and not re.search(r'原价|全价|退款|返还|差价|[?？]|下次|之后|到期', src)):
+        facts['price'] = 'pay half the price for this offer'
     if re.search(r'概率攻击\s*1\s*个随机额外目标', src):
         facts['extra_target'] = 'one random extra target; proc chance alone does not imply random selection'
     if window := re.search(r'(持续时间|[0-9]+\s*小时)内开始的(?:大世界)?采集', src):
         facts['gathering'] = f'only gathering started within {window[1]}; not every gathering in progress'
+    if (re.search(r'(?:^|[，,：:后便就即也都])有机会(?:获得|赢取|赢得|抽中)', src)
+            and not re.search(r'必得|必定|保证|保底|100\s*%|[?？]', src)):
+        facts['chance'] = 'a chance to win, not a guaranteed reward'
+    if re.search(r'(?:^|[，,后])每(?:单|一?[个笔]?订单)(?:可?获得的?|可得)?(?:额外|更多)?积分', src):
+        facts['order_points'] = 'points per order, not per day or first order only'
+    if obj := re.match(r'完成(订单|任务)[，,]?(?:即?可以?|后)?(?:领取|获得|收集|得)', src):
+        facts['completion'] = 'complete orders' if obj[1] == '订单' else 'complete tasks'
+    if (re.match(r'参[与加]攻城[^。；\n]{0,24}(?:获得|领奖|可得)', src)
+            and not re.search(r'胜|赢|攻下|占领|成功|击败|不|无法', src)):
+        facts['siege'] = 'participate in sieges; victory not required'
+    if re.match(r'(?:每轮)?抽奖(?:之)?前[，,]?(?:请|需|须)?先?'
+                r'(?:从[^，。；\n]{0,10}奖励中选[择取]|选[择取](?:一项)?(?:本轮)?(?:目标)?奖励)', src):
+        facts['draw_order'] = 'select the reward before drawing'
+    if re.match(r'(?:每人)?每[日天](?:可|限|成功)?(?:领奖|领取奖励)\s*[一1]\s*次(?!数)', src):
+        facts['claim_period'] = 'one claim per day'
+    if re.search(r'(?:^|[，,。])(?:本轮|所有|全部)?剩余奖励(?:会|将)?一次性(?:发放|发给|结算)', src):
+        facts['payout'] = 'remaining rewards paid all at once'
+    if re.fullmatch(r'(?:该|本|此)?技能(?:无法|不能|不可)与其[他它]技能同时生效[。！!]?', src):
+        facts['exclusive'] = 'cannot be active alongside other skills'
     return facts
 
 
@@ -174,9 +197,23 @@ def _core_facts(src: str) -> dict[str, str]:
         return reward
     if re.search(r'(?:^|[?？。！])\s*放弃(?:后|将|会|将会)?失去获得[^，。；！？\n]{1,20}的机会', src):
         return {'loss': 'opportunity to obtain, not an owned item'}
-    if re.match(r'(?:使?用(?:普通|黄金)?万能卡来?)?兑换(?:您|你)?(?:缺少|缺失|没有|未拥有)的(?:任意)?卡', src):
+    if (re.match(r'(?:使?用(?:普通|黄金)?万能卡来?)?兑换(?:您|你)?(?:缺少|缺失|没有|未拥有)的(?:任意)?卡', src)
+            or re.match(r'(?:您|你)?(?:可以?)?(?:自行)?选择(?:缺失|未拥有)的卡[片牌]?并使?用万能卡(?:进行)?兑换', src)):
         return {'receive': 'a missing card, not the item paid'}
     return {}
+
+
+_PRICE = {
+    # Require a positive full-price purchase and no reference to the actual discount.
+    'en': (r'(?:buy|purchase|subscribe|renew|unlock).{0,65}(?:at|for) (?:the )?full price',
+           r'half|discount|not|instead|without|rather|save|never'),
+    'es': (r'(?:compra|comprar|suscríbete|renueva|desbloquea).{0,65}(?:a|por el) precio completo',
+           r'mitad|medio|descuento|no|en vez|sin|ahorra'),
+    'pt': (r'(?:compre|compra|comprar|assine|renove|desbloqueie).{0,65}(?:a|pelo|por) preço (?:integral|total)',
+           r'metade|meio|desconto|não|nunca|em vez|sem|poupe'),
+    'fr': (r'(?:achète|achetez|acheter|débloquez|renouvelez).{0,65}(?:au plein tarif|au prix fort)',
+           r'moitié|demi|réduction|pas|jamais|au lieu|sans'),
+}
 
 
 def _reward_issue(facts: dict, dst: str, lang: str) -> tuple[str, str] | None:
@@ -184,6 +221,12 @@ def _reward_issue(facts: dict, dst: str, lang: str) -> tuple[str, str] | None:
 
     def matches(patterns):
         return lang in patterns and re.search(rf'\b(?:{patterns[lang]})\b', dst, re.I)
+
+    if 'price' in facts and lang in _PRICE:
+        full, exception = _PRICE[lang]
+        if re.search(rf'\b{full}\b', dst, re.I) and not re.search(
+                rf'\b(?:{exception})\b|50\s*%|[?]|n[’\x27]t\b', dst, re.I):
+            return 'semantic_price_changed', 'Half-price purchase changed to full price'
 
     if 'claim' in facts and lang in _CLAIM_BARE and re.fullmatch(rf'(?:{_CLAIM_BARE[lang]})[!.]?', dst, re.I):
         return 'semantic_action_condition_missing', 'Claim all lost its scope; a bare claim may mean one item'
@@ -199,6 +242,10 @@ def _reward_issue(facts: dict, dst: str, lang: str) -> tuple[str, str] | None:
             if (re.search(rf'\b(?:{_WIN_REQUIRED[lang]})\b', clause.strip(), re.I)
                     and not re.search(r"\b(?:not|never|no|without|nicht|pas|sin|sem|não|не)\b|n['’]t\b", clause, re.I)):
                 return 'semantic_action_condition_missing', 'Participation does not require winning'
+    if ('chance' in facts and lang == 'en'
+            and re.search(r"\b(?:guarantees? (?:that )?you(?: will|'ll)?|guaranteed to) (?:win|get|receive)\b", dst, re.I)
+            and not re.search(r"\b(?:not|no|never|cannot|chance|opportunity|attempt|entry|spin|draw|without)\b|n['’]t\b|\?", dst, re.I)):
+        return 'semantic_reward_guarantee_changed', facts['chance']
     if ('reward' in facts and (risk := matches(_UNCERTAIN_REWARD))
             and not re.search(r"(?:100\s*%|\bnot (?:just )?a)\s*$", dst[:risk.start()], re.I)):
         return 'semantic_reward_guarantee_changed', 'Guaranteed reward described as uncertain'
@@ -217,8 +264,12 @@ def _reward_issue(facts: dict, dst: str, lang: str) -> tuple[str, str] | None:
         return 'semantic_card_eligibility_unverified', 'Verify that new means not owned; otherwise retain the qualifier'
     if 'loss' in facts and matches(_LOSE_ITEM) and not re.search(r"\b(?:not|never|no|nicht|pas|não)\b|n['’]t\b", dst, re.I):
         return 'semantic_opportunity_changed', 'Losing the opportunity is not losing an owned reward'
-    if 'receive' in facts and matches(_REVERSED_TRADE):
-        return 'semantic_exchange_direction_changed', 'Missing card is the output, not the cost'
+    if 'receive' in facts:
+        reversed_choice = lang == 'pt' and re.match(
+            r'(?:podes? )?escolh(?:e|er|a) uma carta (?:que te falt[ae]|em falta) e (?:trocá-la|troca-a|troque-a) '
+            r'por um (?:jóquer|curinga)\b', dst, re.I)
+        if matches(_REVERSED_TRADE) or reversed_choice:
+            return 'semantic_exchange_direction_changed', 'Missing card is the output, not the cost'
     return None
 
 
@@ -231,6 +282,42 @@ _DAMAGE_REDUCTION_LABEL = {
 def _condition_conflict(facts: dict, dst: str, lang: str) -> str:
     """Reject known contrary readings, not unfamiliar synonyms."""
     text = dst.strip().rstrip('!.。！').strip()
+    # Bind the contrary predicate to its object. A daily cap can coexist with
+    # per-order points, and winning a reward need not mean winning a battle.
+    if 'order_points' in facts:
+        limits = {'en': r'\bpoints? (?:per day|only (?:on|for) (?:the|your) first order)\b',
+                  'de': r'punkte nur (?:bei|mit) (?:der|deiner) ersten bestellung\b'}
+        if lang in limits and re.search(limits[lang], text, re.I) and not re.search(
+                r"\b(?:not|no|never|nicht|keine|each|every|per order|pro bestellung|je bestellung)\b|n['’]t\b", text, re.I):
+            return facts['order_points']
+    if 'completion' in facts:
+        order = facts['completion'] == 'complete orders'
+        accept = {'en': r'accept orders?' if order else r'accept (?:tasks?|missions?|quests?)',
+                  'es': r'acepta pedidos?' if order else r'acepta (?:tareas?|misión|misiones)'}
+        if (lang in accept and re.match(rf'{accept[lang]} (?:to (?:get|earn|collect)|para (?:obtener|conseguir|ganar))\b',
+                                        text.lstrip('¡'), re.I)
+                and not re.search(r'\b(?:complet|finish|fulfil|termin|finaliz|entreg)\w*', text, re.I)):
+            return facts['completion'] + ', not merely accept them'
+    if ('siege' in facts and lang == 'en' and re.match(
+            r'(?:(?:earn|get|gain) [\w ]{1,40} by winning sieges?|win sieges? to (?:get|earn|gain))\b', text, re.I)
+            and not re.search(r'\b(?:not|never|no|joining|participating|taking part)\b', text, re.I)):
+        return facts['siege']
+    if ('draw_order' in facts and lang == 'en' and re.match(
+            r'after (?:spinning|drawing|you spin|you draw|(?:your|the) (?:first )?(?:spin|draw))'
+            r'(?: (?:in )?each round)?,? (?:select|choose|pick) [\w ]{0,40}\b(?:rewards?|prizes?)\b', text, re.I)
+            and not re.search(r'\b(?:before|next|following|subsequent)\b', text, re.I)):
+        return facts['draw_order']
+    if 'claim_period' in facts and lang == 'en' and re.match(
+            r'(?:one|1) (?:successful )?claim (?:per (?:player|user) )?per (?:week|month)\b', text, re.I):
+        return facts['claim_period']
+    if 'payout' in facts and lang == 'en' and re.search(
+            r'(?:^|[.,] )(?:all |the )?remaining rewards (?:for (?:this|the) round )?are (?:granted|issued|given|paid out) '
+            r'(?:one at a time|one by one)\b', text, re.I):
+        return facts['payout']
+    if 'exclusive' in facts and lang == 'fr' and re.match(
+            r"(?:cette|la) compétence peut (?:(?:faire|prendre) effet|être active|s['’]activer) en même temps que (?:les |d['’])autres\b",
+            text, re.I):
+        return facts['exclusive']
     if 'state' in facts:
         commands = {'tr': r'aç|kapat', 'pl': r'włącz|wyłącz', 'en': r'enable|disable|turn (?:on|off)'}
         if lang in commands and re.fullmatch(commands[lang], text, re.I):
@@ -297,6 +384,36 @@ def validate_gameplay(row: dict, lang: str, target: str) -> None:
     source = str(row.get('cn') or row.get('source') or '')
     if source and row.get('source_mode') != 'en' and (issues := gameplay_issues(source, target, lang)):
         raise ValueError(f'gameplay facts require correction or review: {issues}')
+
+
+_ACCOUNT = {'en': 'accounts?', 'de': 'konto|konten|accounts?', 'fr': 'comptes?', 'es': 'cuentas?',
+            'pt': 'contas?', 'idn': 'akun', 'ru': r'аккаунт\w*', 'vi': 'tài khoản'}
+
+
+def validate_mixed_scope(slots, lang: str, proposed: dict[str, str], selected: dict[str, str]) -> None:
+    """An unchanged slot may cancel a moved qualifier elsewhere in the same string."""
+    language = lang.lower().replace('_', '-').split('-')[0]
+    if language not in _ACCOUNT or len(slots) < 2:
+        return
+    leaves = {}
+    for slot in slots:
+        leaves.setdefault(slot.path, []).append(slot)
+    for parts in leaves.values():
+        pairs = [(s.target, proposed[s.slot_key], selected[s.slot_key]) for s in parts]
+        if not (any(a != b and c == a for a, b, c in pairs)
+                and any(a != b and c == b for a, b, c in pairs)
+                and all(c in (a, b) for a, b, c in pairs)):
+            continue  # No mixed selection or an independently rephrased fragment.
+        source = ''.join(s.source for s in parts)
+        scopes = [(r'每(?:一个|个)?(?:账号|帐号|账户)', _ACCOUNT[language])]
+        scopes.extend(zip(('每赛季', '每[日天]', '每(?:周|星期)', '每月'), _LIMIT_PERIODS[language]))
+        before, candidate, final = (' '.join(values) for values in zip(*pairs))
+        for qualifier, term in scopes:
+            if not re.search(qualifier, source):
+                continue
+            marker = re.compile(rf'\b(?:{term})\b', re.I)
+            if marker.search(before) and marker.search(candidate) and not marker.search(final):
+                raise ValueError(f'mixed segment selection lost scope: {lang} {parts[0].slot_key} {qualifier}')
 
 
 _GEAR_TARGET_SLOTS = {

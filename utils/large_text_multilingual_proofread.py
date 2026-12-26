@@ -37,7 +37,7 @@ from utils.localization_quality_policy import (
     is_spoken_turn, purpose_fields, requires_name_semantic_check, requires_narrative_review, source_context, split_purpose,
 )
 from utils.localization_tradeoffs import change_kind, copy_role, validate_new_expansion, validate_review_length
-from utils.semantic_constraints import gameplay_facts, validate_gameplay
+from utils.semantic_constraints import gameplay_facts, validate_gameplay, validate_mixed_scope
 from utils.quality_harness_terms import is_fixed_glossary_seed
 from utils.relay_wire_integrity import wire_markers_changed
 from utils.semantic_regression import narrative_repair_hints
@@ -240,7 +240,7 @@ def _language_context(value: Any, lang: str, *, english_reference: bool = False)
         if isinstance(node, dict):
             result = {}
             for field, item in node.items():
-                if field in ('editorial_hint', 'screen_evidence') and (
+                if field in ('editorial_hint', 'screen_evidence', 'ui_layouts') and (
                         not isinstance(item, dict) or lang not in item.get('translations', {})):
                     continue
                 if (field == 'translations' and isinstance(item, dict)
@@ -665,6 +665,21 @@ def _requires_semantic_check(row: dict) -> bool:
 
 
 def _validate_semantic_evidence(fix: dict, row: dict, selected: str, decision: str) -> None:
+    # Old controllers could emit their own REVERT as if the auditor had picked it.
+    # A genuine follow-up may also retain the rejected decision for traceability.
+    if str(row.get("reason") or "").startswith("Known semantic regression blocked:"):
+        raise ValueError("automatic regression fallback is not an independent audit")
+    if "rejected_model_decision" in row:
+        reading = row.get("independent_target_reading")
+        rejected = row["rejected_model_decision"]
+        if (not fix.get("semantic_check_required") or selected != fix.get("current")
+                or not isinstance(rejected, dict) or not isinstance(reading, dict)
+                or any(item.get("review_key") != fix["review_key"]
+                       or str(item.get("lang", "")).upper() != fix["lang"] for item in (reading, rejected))
+                or reading.get("text") != selected or any(
+                    not isinstance(reading.get(k), str) or not reading[k].strip()
+                    for k in ("meaning", "predicate_object", "tone"))):
+            raise ValueError("rejected model decision requires an independent rereading of the selected text")
     check = row.get("semantic_check")
     if fix.get("narrative_review_required") or (fix.get("semantic_check_required") and decision in {"ACCEPT", "REVISE"}):
         if not isinstance(check, dict) or any(
@@ -1587,6 +1602,9 @@ def run_deep_proofread(
                         reasons.append(suggestion["reason"])
                         audit_reasons.append(decision["reason"])
                     final_text = render_reviewed_target(target_template, slots, values)
+                    proposed = {slot.slot_key: suggestions_by_cell[(f"{signature}:segment:{i}", lang)]["suggested"]
+                                for i, slot in enumerate(slots)}
+                    validate_mixed_scope(slots, lang, proposed, values)
                 else:
                     independent_physical += int((signature, lang) in independent_keys)
                     suggestion = suggestions_by_cell[(signature, lang)]

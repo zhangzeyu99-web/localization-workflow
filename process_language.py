@@ -30,6 +30,8 @@ from utils.excel_reader import get_text_pairs, read_language_file, resolve_langu
 from utils.language_detection import inspect_language_file
 from utils.quality_harness import scan_workbook
 from utils.localization_tradeoffs import declared_type, type_columns
+from utils.localization_context import context_columns
+from utils.project_ui_policy import bind_layout, load_ui_policy
 from utils.semantic_constraints import GAMEPLAY_CHECKS
 from utils.source_reference import collect_english_references, normalize_source_mode
 from utils.process_language_terms import (  # noqa: F401  (re-exported)
@@ -138,6 +140,8 @@ def run_machine_review(
 
     states: dict[RowId, RowState] = {}
     types = type_columns(df.columns)
+    policy = load_ui_policy(Path(input_path))
+    screen_col = context_columns([str(col).strip().lower() for col in df.columns]).get('screen')
     skipped = 0
     for rid, (pair_index, row) in zip(row_ids, pairs.iterrows()):
         if rid is None:
@@ -145,6 +149,9 @@ def run_machine_review(
             continue
         state = RowState(rid, str(row['original']), str(row['translation']))
         state.text_type = declared_type(df.loc[pair_index].values, types) if types != (None, None) else ''
+        if policy:
+            screen = df.loc[pair_index].values[screen_col] if screen_col is not None else None
+            state.ui_context = bind_layout({}, policy, [lang], screen)
         reference = english_references.get(pair_index)
         state.source_mode = source_mode
         state.reference_en = reference.text if reference else ''
