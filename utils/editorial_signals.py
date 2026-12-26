@@ -37,7 +37,7 @@ def player_checks(source: str, role: str) -> list[str]:
 
 
 def compare_copy(source: str, target: str, lang: str, role: str, layout: str, *,
-                 compact: bool, likely_ui: bool, gameplay: bool) -> list[str]:
+                 compact: bool, likely_ui: bool, gameplay: bool, include_layout_watch: bool = False) -> list[str]:
     """Look for reading friction even when a string is below a hard length budget."""
     if not target or role == "notice" or not (
             compact or likely_ui or gameplay or role in {"rule", "commerce", "title"}):
@@ -47,9 +47,18 @@ def compare_copy(source: str, target: str, lang: str, role: str, layout: str, *,
         fit_role = "name"
     elif role == "general" and likely_ui and not gameplay:
         fit_role = "control"
-    issues = fit_risk(source, target, lang, fit_role, layout)
+    issues = fit_risk(source, target, lang, fit_role, layout) if compact or likely_ui else []
     text = visible_text(target)
-    if _PADDED.search(text):
+    # A wide, intact label may be the shortest natural translation. Keep
+    # layout estimates in local QA, not in the model's rewrite comparisons.
+    if (not include_layout_watch and issues and set(issues) <= {"ui_wide", "ui_unbreakable"}
+            and lang.lower().replace("_", "-").split("-")[0] not in {"zh", "ja", "ko", "th", "lo", "my", "km"}):
+        words = re.findall(r"[^\W\d_]+", text)
+        if len(words) == 1 or (layout == "unknown" and len(words) == 2 and len(text.strip()) <= 20):
+            issues.clear()
+    # A complete label ("Tempo restante: {0}") is not removable filler.
+    padded = _PADDED.search(text)
+    if padded and re.search(r"[^\W\d_]", re.sub(r"%[sd]", "", text[:padded.start()] + text[padded.end():])):
         issues.append("compare_direct")
     if 36 <= len(text) <= 220 and "\n" not in text and r"\n" not in text:
         words = [word.rstrip("s") if lang.lower() in {"en", "fr", "es", "pt"} else word
@@ -65,8 +74,9 @@ def comparison_guide(rows: list[dict]) -> str:
         guide += (" Read back player_checks from the target as a player before deciding. Compare to the"
                   " source; preserve ambiguity if unresolved. Do not introduce new rules or explanations.")
     if any(row.get("fit_checks") or row.get("layout") for row in rows):
-        guide += (" For fit_checks compare a concise alternative, including below budget. ui_* are pressure"
-                  " estimates, not measured overflow. Test long variable values. fixed: work within the slot;"
+        guide += (" For compare_* check for redundant wording even below budget. ui_* are pressure"
+                  " estimates, not measured overflow or a reason by themselves to change a good short draft."
+                  " Test long variable values. fixed: work within the slot;"
                   " unknown: assume no UI changes; flexible: natural wording can take room. Never invent"
                   " wrapping or remove a referent without explicit same-screen evidence. A wide single word"
                   " may already be ideal; do not invent abbreviations. Retain useful repeats,"

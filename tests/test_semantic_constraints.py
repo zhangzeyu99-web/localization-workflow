@@ -3,6 +3,63 @@ from utils.semantic_constraints import gameplay_facts, gameplay_issues, semantic
 
 
 class GameplayTriggerTests(unittest.TestCase):
+    def test_ambiguous_or_obsolete_clauses_do_not_become_mandatory_facts(self):
+        for fact, source, target in [
+            ('siege', '参与攻城，只有攻克城池才能获得勋章', 'Win sieges to earn medals.'),
+            ('siege', '参与攻城可获得奖章吗？', 'Win sieges to earn medals?'),
+            ('claim_period', '每日领奖一次的限制已改为每周一次', 'One claim per week instead of one per day.'),
+            ('payout', '剩余奖励一次性发放的规则已改为逐一发放', 'Remaining rewards are issued one at a time.'),
+            ('price', '半价购买资格已失效', 'Half-price offer expired.'),
+            ('price', '首次半价订阅，续订按标准价收费', 'Subscribe for ½ price, then renew at full price.'),
+            ('draw_order', '抽奖前选择奖励池，抽奖后选择奖励', 'After spinning, choose a prize from your preselected pool.'),
+            ('draw_order', '抽奖前选择奖励类型', 'After spinning, choose a prize in that category.'),
+            ('chance', '有机会获得宝石，每次都会获得金币', "You may win gems. You're guaranteed to get coins."),
+        ]:
+            with self.subTest(source=source):
+                self.assertNotIn(fact, gameplay_facts(source))
+                self.assertFalse(gameplay_issues(source, target, 'EN'))
+
+    def test_scope_matches_the_action_not_other_qualifiers(self):
+        for source, target in [
+            ('每单额外积分，每天最多100积分', 'Bonus points on all orders. Max 100 points per day.'),
+            ('每单额外积分，每日上限100积分', 'Bonus points/order. Max 100 points per day.'),
+            ('每单额外积分，每天最多100积分', 'Bonus points per completed order, up to 100 points per day.'),
+            ('完成任务可得金币，先接任务再交任务', 'Accept quests to earn coins when you turn them in.'),
+            ('完成订单可得代币', 'Accept orders to get tokens after delivery.'),
+            ('半价购买', 'Buy for ½ price, not at full price.'),
+            ('剩余奖励一次性发放', 'Remaining rewards are granted one by one no longer.'),
+        ]:
+            with self.subTest(source=source, target=target):
+                self.assertFalse(gameplay_issues(source, target, 'en'))
+        for source, target in [
+            ('每日领奖一次，取消领取不消耗次数', "One claim per week. Canceled claims don't count."),
+            ('半价购买礼包（1/2）', 'Buy the pack at full price (1/2).'),
+            ('完成任务可得金币，每日一次', 'Accept quests to earn coins once a day.'),
+            ('有机会获得宝石、金币', "You're guaranteed to get gems and coins."),
+            ('参与攻城战即可获得勋章', 'Win sieges to earn medals.'),
+            ('抽奖前选择目标奖励（必选）', 'After spinning, choose your prize.'),
+            ('剩余奖励一次性发放至邮箱', 'Remaining rewards are issued one at a time.'),
+            ('参与攻城和大地图攻打丧尸获得贡献度', 'Earn contribution by winning sieges and fighting zombies.'),
+            ('每人每日成功领奖 1 次 · 输入错误无消耗', 'One successful claim per player per week.'),
+            ('每轮抽奖前，先从备选奖励中选择一项作为本轮目标奖励。', 'After spinning, choose your prize.'),
+            ('完成任务可得金币', 'Accept quests to earn coins.'),
+        ]:
+            with self.subTest(source=source):
+                self.assertTrue(gameplay_issues(source, target, 'en'))
+
+    def test_exchange_cost_needs_a_directional_verb(self):
+        source = '选择未拥有的卡牌并用万能卡兑换'
+        for lang, good, bad in [
+            ('pt', 'Escolhe e recebe uma carta em falta por um jóquer.', 'Troca uma carta em falta por um jóquer.'),
+            ('pt', 'Não troques uma carta em falta por um jóquer.', 'Troca uma carta em falta por um jóquer no álbum.'),
+            ('es', 'Recibe una carta que te falte por un comodín.', 'Cambia una carta que te falte por un comodín.'),
+            ('fr', 'Obtiens une carte manquante contre un joker.', 'Échange une carte manquante contre un joker.'),
+            ('de', 'Erhalte eine fehlende Karte gegen einen Joker.', 'Tausche eine fehlende Karte gegen einen Joker.'),
+        ]:
+            with self.subTest(lang=lang):
+                self.assertFalse(gameplay_issues(source, good, lang))
+                self.assertEqual(gameplay_issues(source, bad, lang)[0][0], 'semantic_exchange_direction_changed')
+
     def test_contrary_action_and_valid_paraphrase(self):
         for source, lang, bad, good in [
             ('完成订单，领取代币', 'en', 'Accept orders to get tokens.', 'Earn tokens by filling orders.'),

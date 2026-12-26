@@ -487,10 +487,11 @@ def prepare_pack(
                         if text_type:
                             row_context["text_type"] = text_type
                     row_context = enrich_context(row_context, source_text, purpose_columns, values)
-                    if ui_policy:
+                    if ui_policy or "screen" in purpose_columns:
                         screen_col = purpose_columns.get("screen")
                         screen = values[screen_col] if screen_col is not None and screen_col < len(values) else None
-                        row_context = bind_layout(row_context, ui_policy, target_langs, screen)
+                        row_context = bind_layout(row_context, ui_policy, target_langs, screen, source_text,
+                                                  "cn" if use_current_cn else source_mode)
                     if source_mode == "cn" or use_current_cn:
                         reference_en = ""
                         reference_status = "not_requested"

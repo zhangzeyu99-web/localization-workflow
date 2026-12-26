@@ -752,6 +752,7 @@ def _build_batch_manifest(
                     str(getattr(state, "reference_en_status", "not_requested")),
                 ),
                 "source_mode": str(getattr(state, "source_mode", "cn")),
+                **({"ui_context": state.ui_context} if getattr(state, "ui_context", None) else {}),
             }
         )
 
@@ -814,6 +815,7 @@ def collect_recheck_rows(states, batches) -> list[dict]:
                 'original': state.original,
                 'translation': state.fixed_translation,
                 'text_type': getattr(state, 'text_type', '') or getattr(state, 'name_type', ''),
+                **({'context': state.ui_context} if getattr(state, 'ui_context', None) else {}),
                 **({
                     'ui_length_policy': state.short_text_length_policy,
                     'ui_length_budget': state.short_text_budget,
@@ -967,6 +969,8 @@ def merge_review_batches(
             state = states.get(row_id)
             if state is None:
                 raise ValueError(f"Row {row_id} no longer exists for merge")
+            if row.get("ui_context", {}) != getattr(state, "ui_context", {}):
+                raise ValueError(f"UI context drift before merge in {manifest_path.name} for row {row_id}")
             current_fingerprint = build_row_fingerprint(
                 row_id,
                 str(state.original),

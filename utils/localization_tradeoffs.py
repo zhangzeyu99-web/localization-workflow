@@ -144,7 +144,7 @@ def needs_expansion_review(row: dict, before: str, after: str) -> bool:
                 and (is_compact_copy(row) or possible_short_ui(row)))
 
 
-def comparison_fields(row: dict, role: str, stage: str, target_langs=()) -> dict:
+def comparison_fields(row: dict, role: str, stage: str, target_langs=(), *, include_layout_watch=False) -> dict:
     if role in {"story", "art", "profile"}:
         return {}
     if _fragment(row):
@@ -177,13 +177,13 @@ def comparison_fields(row: dict, role: str, stage: str, target_langs=()) -> dict
         if not lang:
             continue
         layout = layouts.get(lang.upper(), "unknown")
-        if layout in {"fixed", "flexible"} and (compact or likely or role == "title"):
+        if layout in {"fixed", "flexible"} and (compact or likely):
             result.setdefault("layout", {})[lang] = layout
         for key, text in (("draft", draft), ("candidate", row.get("suggested") if stage == "audit" else None)):
             if not text or (key == "candidate" and text == draft):
                 continue
             flags = compare_copy(source, text, lang, role, layout, compact=compact, likely_ui=likely,
-                                 gameplay=bool(questions))
+                                 gameplay=bool(questions), include_layout_watch=include_layout_watch)
             if flags:
                 result.setdefault("fit_checks", {}).setdefault(lang, {})[key] = flags
     return result
@@ -346,6 +346,9 @@ def validate_new_expansion(row: dict, response: dict, phase: str) -> None:
         return
     reason = str(response.get("reason") or "").strip()
     detail = re.sub(r"^(?:meaning|grammar|term|format)[:：]\s*", "", reason, flags=re.I)
+    if (response.get("decision") != "ACCEPT" and (is_compact_copy(row) or possible_short_ui(row))
+            and re.fullmatch(r"(?:(?:ui_(?:wide|unbreakable|variable|break)|fit_checks)[,;.!，。:\s]*)+", detail, re.I)):
+        raise ValueError("An estimated layout signal alone is not a concrete reason to rewrite a short draft.")
     if not is_compact_copy(row):
         if needs_expansion_review(row, before, after) and _STYLE_ONLY.fullmatch(detail):
             raise ValueError("Do not lengthen a possible short label solely for consistency.")

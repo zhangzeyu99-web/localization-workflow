@@ -63,7 +63,7 @@ def focus_reasons(row: dict) -> list[str]:
     if len(row.get("term_hits") or []) >= 3:
         reasons.append("dense_terms")
     targets = row.get("translations") or {row.get("lang"): row.get("current")}
-    checks = comparison_fields(row, role, "review" if row.get("translations") else "audit")
+    checks = comparison_fields(row, role, "review" if row.get("translations") else "audit", include_layout_watch=True)
     reasons.extend("player:" + question.partition(":")[0] for question in checks.get("player_checks", []))
     if len(source) > 80 or any(len(str(t or "")) > 180 for t in targets.values()) or any(
             re.search(r"[\r\n]|\\n", str(t or "")) for t in (source, *targets.values())):

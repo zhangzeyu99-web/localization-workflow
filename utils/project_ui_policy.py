@@ -5,7 +5,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from openpyxl import load_workbook
+
 from utils.language_config import SUPPORTED_TRANSLATION_LANGUAGES
+from utils.localization_context import context_columns
+from utils.localization_tradeoffs import is_compact_copy, possible_short_ui
 
 _LAYOUTS = ("fixed", "flexible", "unknown")
 _FILE = "localization_ui.json"
@@ -46,14 +50,48 @@ def load_ui_policy(source: Path) -> dict:
     return {}
 
 
-def bind_layout(context, policy, languages, screen=None):
+def ordinary_screens(source: Path, frame) -> dict:
+    """Pandas renames duplicate headers and substitutes Excel's cached formula results."""
+    headers = [str(col).strip().lower() for col in frame.columns]
+    col = context_columns(headers).get("screen")
+    if col is None or source.suffix.lower() == ".xls":
+        return {}
+    if source.suffix.lower() == ".csv":
+        if any(h.rpartition(".")[0] == headers[col] and h.rpartition(".")[2].isdigit() for h in headers):
+            return {}
+        return frame.iloc[:, col].to_dict()
+    book = load_workbook(source, read_only=True, data_only=False)
+    try:
+        rows = book.worksheets[0].iter_rows(values_only=True)
+        raw = [str(v or "").strip().lower() for v in next(rows, ())]
+        if context_columns(raw).get("screen") != col:
+            return {}
+        return {i: row[col] for i, row in zip(frame.index, rows) if col < len(row)}
+    finally:
+        book.close()
+
+
+def ordinary_ui_context(policy: dict, language: str, screen, purpose: str, source: str, source_mode: str) -> dict:
+    """Bind explicit UI use to ordinary drafts, rechecks and cache entries."""
+    context = {}
+    if purpose:
+        context["text_type"] = purpose
+    return bind_layout(context, policy, [language], screen, source, source_mode)
+
+
+def bind_layout(context, policy, languages, screen, source, source_mode):
     """Project < exact screen < screen and language. Only pass resolved enums to models."""
-    if not policy:
+    hint = {"context": context, "cn": source, "source_mode": source_mode}
+    if not (is_compact_copy(hint) or possible_short_ui(hint)):
         return context
     fields = context if isinstance(context, dict) else {"type": context}
     screen = screen.strip() if isinstance(screen, str) else fields.get("screen")
-    if not isinstance(screen, str) or screen.startswith("="):
+    if not isinstance(screen, str) or not screen or screen.startswith("="):
         screen = None
+    else:
+        context = fields = {**fields, "screen": screen}
+    if not policy:
+        return context
     modes = policy.get("screens", {}).get(screen, {})
     default = modes.get("*", policy.get("default", "unknown"))
     layouts = {lang.upper(): modes.get(lang.upper(), default) for lang in languages}

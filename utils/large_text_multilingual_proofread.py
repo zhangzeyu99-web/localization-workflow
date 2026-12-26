@@ -37,7 +37,7 @@ from utils.localization_quality_policy import (
     is_spoken_turn, purpose_fields, requires_name_semantic_check, requires_narrative_review, source_context, split_purpose,
 )
 from utils.localization_tradeoffs import change_kind, copy_role, validate_new_expansion, validate_review_length
-from utils.semantic_constraints import gameplay_facts, validate_gameplay, validate_mixed_scope
+from utils.semantic_constraints import gameplay_facts, mixed_scope_conflicts, validate_gameplay, validate_segment_selection
 from utils.quality_harness_terms import is_fixed_glossary_seed
 from utils.relay_wire_integrity import wire_markers_changed
 from utils.semantic_regression import narrative_repair_hints
@@ -1240,6 +1240,42 @@ def run_deep_proofread(
                 lang_cache_keys[(key, lang)] = _position_key(parent, lang, key, _audit_item_key(fix), parent_keys)
             lang_reusable_audits = _load_audit_item_checkpoints(
                 audit_checkpoint_dir, lang_api_fixes, indexed=audit_index, cache_keys=lang_cache_keys)
+            # A locally valid decision can cancel a qualifier moved into another
+            # span. Retry that leaf with an explicit whole-sentence constraint,
+            # leaving both the original receipts and unrelated decisions intact.
+            if lang_reusable_audits and whole_contexts:
+                by_key = {f['review_key']: f for f in lang_api_fixes}
+            # Separate cache identity for each corrective pass. A third invalid
+            # choice still blocks; never keep submitting unchanged requests.
+            for attempt in (1, 2):
+                if not lang_reusable_audits or not whole_contexts:
+                    break
+                retries = []
+                for signature, _ in whole_contexts:
+                    template, slots = structured_cells[(signature, lang)]
+                    cells = {s.slot_key: (f'{signature}:segment:{i}', lang) for i, s in enumerate(slots)}
+                    proposed = {k: suggested_cells[cell] for k, cell in cells.items()}
+                    selected = {k: lang_reusable_audits[cell]['final'] for k, cell in cells.items()
+                                if cell in lang_reusable_audits}
+                    conflicts = dict(mixed_scope_conflicts(template, slots, lang, proposed, selected))
+                    for slot in slots:
+                        if slot.path not in conflicts:
+                            continue
+                        cell = cells[slot.slot_key]
+                        fix = by_key[cell[0]]
+                        note = ("Check the fixed prefix and suffix; a change in another span may move the "
+                                "qualifier. " if attempt == 2 else "")
+                        fix['context'] = {**fix['context'], 'scope_recheck': note + (
+                            f"Mixed choices lost the scope '{conflicts[slot.path]}'. Keep its meaning once "
+                            "across this whole string. Judge this segment together with the other changes.")}
+                        lang_cache_keys[cell] = _position_key(
+                            representatives[signature], lang, cell[0], _audit_item_key(fix), parent_keys)
+                        del lang_reusable_audits[cell]
+                        retries.append(fix)
+                if not retries:
+                    break
+                lang_reusable_audits.update(_load_audit_item_checkpoints(
+                    audit_checkpoint_dir, retries, indexed=audit_index, cache_keys=lang_cache_keys))
             lang_audit_jobs: list[tuple[list[dict[str, Any]], Path]] = []
             for batch in _partition_requests(lang_api_fixes, max_rows=batch_size, max_chars=48000, output_languages=1,
                                              stage="audit"):
@@ -1604,7 +1640,7 @@ def run_deep_proofread(
                     final_text = render_reviewed_target(target_template, slots, values)
                     proposed = {slot.slot_key: suggestions_by_cell[(f"{signature}:segment:{i}", lang)]["suggested"]
                                 for i, slot in enumerate(slots)}
-                    validate_mixed_scope(slots, lang, proposed, values)
+                    validate_segment_selection(target_template, slots, lang, proposed, values)
                 else:
                     independent_physical += int((signature, lang) in independent_keys)
                     suggestion = suggestions_by_cell[(signature, lang)]
@@ -1618,7 +1654,6 @@ def run_deep_proofread(
                     raise ValueError(f"final token mismatch after assembly: {row.get('key')} {lang}")
                 if signature in structured_signatures:
                     validate_review_length(row, lang, before, final_text)
-                    validate_gameplay(row, lang, final_text)
                     # A segment has no independent UI budget. Judge net growth on the rendered cell.
                     if change_kind(before, final_text) == "expanded":
                         for reason in growth_reasons:
