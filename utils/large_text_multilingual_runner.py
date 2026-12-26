@@ -334,9 +334,10 @@ def _verify_review_targets(initial: Path, final: Path, languages: list[str], cel
     from utils.large_text_multilingual_executor import _read_jsonl
     from utils.large_text_multilingual_proofread import (
         _attach_dialogue_evidence, _requires_semantic_check, _review_row, _review_signature,
-        _segment_review_row, _target_neighbors, _validate_semantic_evidence,
+        _segment_review_row, _target_neighbors, _validate_audit,
     )
     from utils.structured_text_template import aligned_review_slots, render_reviewed_target, should_use_template
+    from utils.semantic_constraints import validate_segment_selection
 
     rows = _attach_dialogue_evidence(_read_jsonl(initial))
     if len(rows) * len(languages) != cells:
@@ -350,12 +351,14 @@ def _verify_review_targets(initial: Path, final: Path, languages: list[str], cel
         decision, text = audit["decision"], audit["final"]
         if (status == "KEEP" and suggested != original) or (decision == "REVERT" and text != original):
             raise ValueError(f"review evidence does not match the original target for {key}")
-        if key not in used and _requires_semantic_check(trusted):
-            fix = {**trusted, "lang": key[1], "current": original, "suggested": suggested,
-                   "semantic_check_required": True}
+        if key not in used:
+            fix = {**trusted, "lang": key[1], "status": status, "current": original, "suggested": suggested,
+                   "semantic_check_required": _requires_semantic_check(trusted)}
             if trusted.get("narrative_review_required"):
                 fix["target_neighbors"] = _target_neighbors(trusted.get("dialogue_evidence") or {}, key[1])
-            _validate_semantic_evidence(fix, audit, text, decision)
+            # Reuse live selection checks, not just the evidence shape. Replaying
+            # an old journal must not turn a known bad action into a valid KEEP.
+            _validate_audit([fix], [{"review_key": key[0], "lang": key[1], **audit}])
         used.add(key)
         return text
 
@@ -374,10 +377,13 @@ def _verify_review_targets(initial: Path, final: Path, languages: list[str], cel
                     if not slots:
                         raise ValueError("missing structured review evidence")
                     values = {}
+                    proposed = {}
                     for i, slot in enumerate(slots):
                         key = f"{signature}:segment:{i}"
                         part = _segment_review_row(row, key, {lang: slot}, [lang])
                         values[slot.slot_key] = selected((key, lang), slot.target, part)
+                        proposed[slot.slot_key] = receipts[(key, lang)][1]
+                    validate_segment_selection(template, slots, lang, proposed, values)
                     translations[lang] = render_reviewed_target(template, slots, values)
                 else:
                     translations[lang] = selected((signature, lang), original, trusted)
@@ -404,6 +410,12 @@ def full_review_evidence(manifest: dict, cache: Path, cells: int, *, rescan: boo
     inputs = manifest["inputs"]
     languages = inputs["target_languages"]
     saved = manifest.get("review_evidence")
+    # v2 rejected controller-generated REVERTs but did not bind the gameplay
+    # check to the actual selection. Upgrade prior evidence by local replay.
+    previous = versions.copy()
+    previous[2] = {**versions[2], "selection_version": 2}
+    verified = versions.copy()
+    verified[2] = {**versions[2], "selection_version": 3}
     coverage = review_coverage("full", cells, proof, requested_policy="all")
     if (inputs.get("proofread_mode") != "full" or inputs.get("audit_policy", "all") != "all"
             or coverage["level"] != "full_two_pass" or manifest.get("review_coverage") != coverage
@@ -414,13 +426,13 @@ def full_review_evidence(manifest: dict, cache: Path, cells: int, *, rescan: boo
             or cache.resolve() != root / "final_cache.jsonl"
             or any(v["mtime_ns"] > versions[0]["mtime_ns"] for v in versions[1:])
             or proof.get("audit_auto_accepted_low_risk_cells") != 0
-            or ("review_evidence" in manifest and saved not in (versions, versions[:-1]))):
+            or ("review_evidence" in manifest and saved not in (verified, previous, versions, versions[:-1]))):
         raise ValueError("missing, stale or incomplete full/all review evidence")
     # Only the controller stores versions, after validating both complete files.
     # Status polling and Excel readback should not rescan a large audit journal.
     # Older receipts did not bind the draft. Recheck those locally without API requests.
-    if saved == versions and not rescan:
-        return versions
+    if saved == verified and not rescan:
+        return verified
 
     def records(path):
         with path.open(encoding="utf-8-sig") as stream:
@@ -454,7 +466,7 @@ def full_review_evidence(manifest: dict, cache: Path, cells: int, *, rescan: boo
     _verify_review_targets(initial, cache, languages, cells, receipts)
     if pending or versions != [_file_version(p) for p in paths]:
         raise ValueError("missing independent audit or changed evidence")
-    return versions
+    return verified
 
 
 def _excel_binding(manifest_path: Path) -> tuple:

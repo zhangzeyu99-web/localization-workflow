@@ -305,12 +305,14 @@ def agent_prepare(args):
     print(f"  AI审查范围:   {scope_text}")
     print(f"  AI提示词:     {review_dir}/ ({len(batches)} 个文件)")
     print(f"  响应模板:     主批次 {seeded_main} 个, 二次批次 {seeded_recheck} 个")
+    print("  模板仅列 ID，请逐行填写 KEEP 或 FIX | 修订译文，每个 ID 只答一次。")
     if recheck_rows:
         print(f"  二次审查提示词: {len(recheck_rows)} 行术语漏网")
     print()
     print("  下一步: 读取 batch_N.txt → 发给 LLM → 保存回复为 batch_N_response.txt")
     if recheck_rows:
         print("  二次审查: 读取 batch_recheck_N.txt → 发给 LLM → 保存为 batch_recheck_N_response.txt")
+        print("  术语复查基于主审前的译文；若两份修订冲突，请核对并统一后再合并。")
     print(f"  然后运行: python cli.py --input {args.input} --auto-fix --agent merge")
     _hr('═')
     print()

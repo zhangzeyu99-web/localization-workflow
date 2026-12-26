@@ -6,7 +6,7 @@ import re
 
 from utils.localization_quality_policy import purpose_fields, requires_name_semantic_check
 from utils.localization_tradeoffs import (
-    check_redundancy, compact_budget, copy_role, is_compact_copy, needs_expansion_review,
+    check_redundancy, compact_budget, comparison_fields, copy_role, is_compact_copy, needs_expansion_review,
     possible_short_ui, validate_new_expansion, validate_review_length,
 )
 from utils.semantic_constraints import gameplay_facts, has_prohibition, is_ability_request
@@ -63,6 +63,8 @@ def focus_reasons(row: dict) -> list[str]:
     if len(row.get("term_hits") or []) >= 3:
         reasons.append("dense_terms")
     targets = row.get("translations") or {row.get("lang"): row.get("current")}
+    checks = comparison_fields(row, role, "review" if row.get("translations") else "audit", include_layout_watch=True)
+    reasons.extend("player:" + question.partition(":")[0] for question in checks.get("player_checks", []))
     if len(source) > 80 or any(len(str(t or "")) > 180 for t in targets.values()) or any(
             re.search(r"[\r\n]|\\n", str(t or "")) for t in (source, *targets.values())):
         reasons.append("long_or_multiline")
@@ -80,6 +82,9 @@ def focus_reasons(row: dict) -> list[str]:
                 reasons.append(f"length:{lang}")
             if check_redundancy(role, target, is_ui=ui_hint):
                 reasons.append(f"check_redundancy:{lang}")
+    for lang, flags in checks.get("fit_checks", {}).items():
+        reasons.extend(f"{flag}:{lang}" for flag in flags.get("draft", [])
+                       if flag != "ui_wide" or f"length:{lang}" not in reasons)
     return reasons
 
 

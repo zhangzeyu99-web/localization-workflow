@@ -503,7 +503,9 @@ def _run_pipeline(
                 term_base=term_base,
             )
             _write_json(final_lint_path, result)
-            surface = scan_cache_surface(_read_jsonl(final_cache), target_langs)
+            selected_rows = _read_jsonl(final_cache)
+            _write_json(work_dir / "final_editorial_focus.json", focus_plan(selected_rows))
+            surface = scan_cache_surface(selected_rows, target_langs)
             _write_json(work_dir / 'final_surface_precheck.json', surface)
             if result["hard_blockers"]:
                 raise ValueError(
@@ -524,6 +526,8 @@ def _run_pipeline(
         raise ValueError("missing or inconsistent physical review coverage before export")
     focus_path = work_dir / "editorial_focus.json"
     manifest["artifacts"]["editorial_focus"] = str(focus_path)
+    if proof_summary:
+        manifest["artifacts"]["final_editorial_focus"] = str(work_dir / "final_editorial_focus.json")
     manifest["review_coverage"] = coverage
     if proofread_mode == "full" and audit_policy == "all":
         manifest.pop("review_evidence", None)

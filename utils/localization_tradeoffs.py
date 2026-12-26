@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 
+from utils.editorial_signals import compare_copy, comparison_guide, player_checks
 from utils.localization_quality_policy import purpose_fields, requires_narrative_review, split_purpose
 from utils.readability_checker import TEXT_TYPE_HEADERS
 from utils.semantic_constraints import gameplay_facts, is_ability_request
@@ -47,7 +48,7 @@ def check_redundancy(role: str, target: str, *, is_ui=False) -> bool:
 
 _GUIDANCE = {
     "badge": "Use the shortest familiar, unambiguous label. A payment bonus must not sound like a fee.",
-    "control": "Keep the action or state immediately clear; omit an object only if the screen supplies it.",
+    "control": "Distinguish action vs state. Compare a verb or state alone only if the object is visibly supplied.",
     "counter": "Keep cap, reset period, counts and separators. Permanent is not a recurring cap.",
     "name": "Keep the object and distinguishing modifier. Remove filler, not identity or official names.",
     "rule": "Use fewer words, keeping trigger, actor, target, count, effect, exceptions and timing. No badge word budget.",
@@ -107,7 +108,8 @@ def role_guidance(roles) -> str:
         guide += (" For compact UI, titles and rules only, test removing redundant instructions or repeated words "
                   "even below budget. Keep repetition that conveys voice or timing in dialogue. "
                   "Prefer the shorter option only if equally clear, natural and distinct. "
-                  "Keep an effective short draft. Never drop a condition, quantity or the actual tap target.")
+                  "Keep an effective short draft. Never drop a condition, quantity or the actual tap target."
+                  " Without layout evidence assume no UI changes. Do not rely on resizing or wrapping.")
     return guide
 
 
@@ -142,6 +144,51 @@ def needs_expansion_review(row: dict, before: str, after: str) -> bool:
                 and (is_compact_copy(row) or possible_short_ui(row)))
 
 
+def comparison_fields(row: dict, role: str, stage: str, target_langs=(), *, include_layout_watch=False) -> dict:
+    if role in {"story", "art", "profile"}:
+        return {}
+    if _fragment(row):
+        context = row.get("context") or {}
+        whole = context.get("whole_cell_source") if isinstance(context, dict) else None
+        if (stage != "audit" or row.get("source_mode") == "en" or not isinstance(whole, list)
+                or len(whole) != 1 or not isinstance(whole[0], str)):
+            return {}
+        # The visible leaf excludes tokens. It supplies context, never a slot budget.
+        questions = player_checks(whole[0], role)
+        return {"player_checks": questions} if questions else {}
+    primary_en = row.get("source_mode") == "en"
+    source = str(row.get("translation_source") or (primary_en and row.get("reference_en"))
+                 or row.get("cn") or row.get("source") or row.get("original") or "")
+    if not source:
+        return {}
+    questions = [] if primary_en else player_checks(source, role)
+    result = {"player_checks": questions} if questions else {}
+    context, _ = purpose_fields(row)
+    layouts = (context.get("ui_layouts") or {}).get("translations", {})
+    compact = is_compact_copy(row)
+    likely = role == "general" and possible_short_ui(row)
+    if stage == "translate":
+        values = dict.fromkeys(target_langs)
+    elif stage == "review":
+        values = row.get("translations") or {}
+    else:
+        values = {row.get("lang"): row.get("current") or row.get("translation")}
+    for lang, draft in values.items():
+        if not lang:
+            continue
+        layout = layouts.get(lang.upper(), "unknown")
+        if layout in {"fixed", "flexible"} and (compact or likely):
+            result.setdefault("layout", {})[lang] = layout
+        for key, text in (("draft", draft), ("candidate", row.get("suggested") if stage == "audit" else None)):
+            if not text or (key == "candidate" and text == draft):
+                continue
+            flags = compare_copy(source, text, lang, role, layout, compact=compact, likely_ui=likely,
+                                 gameplay=bool(questions), include_layout_watch=include_layout_watch)
+            if flags:
+                result.setdefault("fit_checks", {}).setdefault(lang, {})[key] = flags
+    return result
+
+
 def transport_row(row: dict, stage: str = "", target_langs=()) -> dict:
     role = copy_role(row)
     context, value = purpose_fields(row)
@@ -156,9 +203,10 @@ def transport_row(row: dict, stage: str = "", target_langs=()) -> dict:
                      "to act; retain the object, scope and outcome.")
         elif row.get("source_mode") != "en" and is_ability_request(row.get("cn") or ""):
             check = "Check request vs ability question in context; do not turn a question into a ban or an order."
-    if role == "general" and "copy_role" not in row and not facts and not check:
+    comparisons = comparison_fields(row, role, stage, target_langs)
+    if role == "general" and "copy_role" not in row and not facts and not check and not comparisons:
         return row
-    result = dict(row, copy_role=role)
+    result = dict(row, copy_role=role, **comparisons)
     if check:
         result["editorial_check"] = check
     if facts:
@@ -236,7 +284,7 @@ def role_payload(payload: dict, stage: str) -> tuple[dict, str]:
     field = "suggestions" if stage == "audit" else "rows"
     rows = [transport_row(row, stage, payload.get("target_languages") or ()) for row in payload.get(field) or []]
     roles = [row.get("copy_role", "general") for row in rows]
-    guide = role_guidance(roles)
+    guide = role_guidance(roles) + comparison_guide(rows)
     if any(role == "general" and possible_short_ui(row) for role, row in zip(roles, rows)):
         guide += (" For untyped short sources, check whether context supports a compact label. "
                   "Keep good short wording; do not lengthen just for consistency. Do not impose a button "
@@ -298,6 +346,9 @@ def validate_new_expansion(row: dict, response: dict, phase: str) -> None:
         return
     reason = str(response.get("reason") or "").strip()
     detail = re.sub(r"^(?:meaning|grammar|term|format)[:：]\s*", "", reason, flags=re.I)
+    if (response.get("decision") != "ACCEPT" and (is_compact_copy(row) or possible_short_ui(row))
+            and re.fullmatch(r"(?:(?:ui_(?:wide|unbreakable|variable|break)|fit_checks)[,;.!，。:\s]*)+", detail, re.I)):
+        raise ValueError("An estimated layout signal alone is not a concrete reason to rewrite a short draft.")
     if not is_compact_copy(row):
         if needs_expansion_review(row, before, after) and _STYLE_ONLY.fullmatch(detail):
             raise ValueError("Do not lengthen a possible short label solely for consistency.")

@@ -23,8 +23,10 @@ from utils.excel_reader import get_text_pairs, read_language_file, resolve_langu
 from utils.language_config import SUPPORTED_TRANSLATION_LANGUAGES, normalize_language_code
 from utils.localization_quality_policy import QUALITY_POLICY_VERSION, localization_quality_policy, requires_name_semantic_check
 from utils.localization_tradeoffs import (
-    compact_budget, copy_role, declared_type, role_guidance, type_columns, validate_review_length,
+    compact_budget, comparison_fields, copy_role, declared_type, role_guidance, type_columns, validate_review_length,
 )
+from utils.editorial_signals import comparison_guide
+from utils.project_ui_policy import load_ui_policy, ordinary_screens, ordinary_ui_context
 from utils.semantic_constraints import validate_gameplay
 from utils.name_policy import build_name_policy, resolve_name_type
 from utils.source_reference import (
@@ -135,6 +137,8 @@ def prepare_translation_harness(
 
     df, col_map = read_language_file(str(input_path))
     types = type_columns(df.columns)
+    policy = load_ui_policy(input_path)
+    screens = ordinary_screens(input_path, df)
     resolved_lang_index = resolve_language_index(col_map, lang, lang_index)
     pairs = get_text_pairs(df, col_map, lang_index=resolved_lang_index)
     term_lookup = _load_term_base(str(term_base_path) if term_base_path else None, lang=lang)
@@ -170,10 +174,6 @@ def prepare_translation_harness(
         reference_en_status = reference.status if reference else "not_requested"
         translation_source = reference_en if source_mode == "en" else source
         current_target = _seed_target(source, str(pair["translation"]), target_status, lang=lang)
-        cached_translation = cache.get(
-            (source, reference_en, reference_en_status),
-            "",
-        )
         term_hits = _term_hits(source, term_lookup)
         name_type = resolve_name_type(source, term_lookup)
         name_policy = build_name_policy(name_type, lang=lang)
@@ -181,6 +181,13 @@ def prepare_translation_harness(
         text_type = purpose or name_type or classify_text(source, current_target)
         typed = {"source": source, "text_type": text_type, "id": row_id, "source_mode": source_mode}
         role = copy_role(typed)
+        context = ordinary_ui_context(policy, lang, screens.get(pair_index), purpose, source, source_mode)
+        cached_translation = cache.get((source, reference_en, reference_en_status, _usage_key(context)), "")
+        if current_target and current_target not in (source, cached_translation):
+            cached_translation = ""  # Never prefill a different draft over an existing target.
+        checks = comparison_fields(dict(typed, translation_source=translation_source, lang=lang,
+                                        context=context,
+                                        current=current_target), role, "")
         ui_meta = _build_ui_length_meta(typed, current_target, lang)
         rows.append(
             {
@@ -192,6 +199,7 @@ def prepare_translation_harness(
                 "reference_en": reference_en,
                 "reference_en_status": reference_en_status,
                 "current_target": current_target,
+                **({"ui_context": context} if context else {}),
                 "text_type": text_type,
                 "copy_role": role,
                 "placeholders": extract_vars(source),
@@ -202,7 +210,9 @@ def prepare_translation_harness(
                 "name_type": name_type,
                 "name_policy": name_policy,
                 "style_hint": style_hint,
-                "language_quality_policy": localization_quality_policy(lang) + role_guidance([role]),
+                **checks,
+                "language_quality_policy": (localization_quality_policy(lang) + role_guidance([role])
+                                            + comparison_guide([checks])),
                 "language_quality_policy_version": QUALITY_POLICY_VERSION,
                 "cache_hit": bool(cached_translation),
                 "cached_translation": cached_translation,
@@ -211,6 +221,7 @@ def prepare_translation_harness(
 
     manifest = {
         "version": 2,
+        "usage_binding": 1,
         "language": lang,
         "source_mode": source_mode,
         "english_reference_status": (
@@ -277,12 +288,20 @@ def apply_translation_response(
         raise ValueError('workpack coverage differs from manifest')
     source_frame, source_columns = read_language_file(str(input_path))
     source_pairs = get_text_pairs(source_frame, source_columns, lang_index=int(manifest.get('lang_index', 0)))
-    bound_rows = [(_coerce_row_id(pair['id']), str(pair['original'])) for _, pair in source_pairs.iterrows()
+    bound_rows = [(i, _coerce_row_id(pair['id']), str(pair['original'])) for i, pair in source_pairs.iterrows()
                   if _coerce_row_id(pair['id']) is not None]
-    if [(row.get('id'), row.get('source')) for row in workpack] != bound_rows:
+    if [(row.get('id'), row.get('source')) for row in workpack] != [(rid, src) for _, rid, src in bound_rows]:
         raise ValueError('workpack source/ID binding differs from input workbook')
-    for row in workpack:
-        source = row['source']
+    if manifest.get("usage_binding"):
+        policy = load_ui_policy(input_path)
+        screens = ordinary_screens(input_path, source_frame)
+        types = type_columns(source_frame.columns)
+    for row, (i, _, source) in zip(workpack, bound_rows, strict=True):
+        if manifest.get("usage_binding"):
+            purpose = declared_type(source_frame.loc[i].values, types) if types != (None, None) else ""
+            context = ordinary_ui_context(policy, lang, screens.get(i), purpose, source, manifest["source_mode"])
+            if context != row.get("ui_context", {}):
+                raise ValueError(f"UI context drift before applying translation for row {row['id']}")
         if (row.get('source_cn', source) != source or row.get('placeholders') != extract_vars(source)
                 or row.get('tags') != _extract_tags(source) or row.get('newline_shape') != _newline_shape(source)):
             raise ValueError('workpack format contract differs from input workbook')
@@ -614,19 +633,23 @@ def _write_translations_to_workbook(workbook_path: Path, responses: dict[RowId, 
         readback.close()
 
 
+def _usage_key(context: dict | None) -> str:
+    return json.dumps(context or {}, ensure_ascii=False, sort_keys=True)
+
+
 def _load_translation_cache(
     project_dir: Path,
     lang: str,
     style_hint: str = "",
     source_mode: str = "cn",
     term_lookup: dict[str, dict] | None = None,
-) -> dict[tuple[str, str, str], str]:
+) -> dict[tuple[str, str, str, str], str]:
     cache_path = project_dir / ".translation_cache" / f"{lang}.jsonl"
     if not cache_path.exists():
         return {}
     requested_hint = _normalize_style_hint(style_hint)
     requested_source_mode = normalize_source_mode(source_mode)
-    cache: dict[tuple[str, str, str], str] = {}
+    cache: dict[tuple[str, str, str, str], str] = {}
     for row in _read_jsonl(cache_path):
         cached_hint = _normalize_style_hint(row.get("style_hint", ""))
         if cached_hint != requested_hint:
@@ -646,7 +669,7 @@ def _load_translation_cache(
         reference_en_status = str(row.get("reference_en_status", "not_requested"))
         translation = str(row.get("translation", ""))
         if source and translation:
-            cache[(source, reference_en, reference_en_status)] = translation
+            cache[(source, reference_en, reference_en_status, _usage_key(row.get("ui_context")))] = translation
     return cache
 
 
@@ -672,6 +695,7 @@ def _update_translation_cache(
                 normalize_source_mode(row.get("source_mode", "cn")),
                 str(row.get("reference_en", "")),
                 str(row.get("reference_en_status", "not_requested")),
+                _usage_key(row.get("ui_context")),
             )
             current[cache_key] = row
     for row in workpack:
@@ -681,8 +705,10 @@ def _update_translation_cache(
         source = str(row["source"])
         reference_en = str(row.get("reference_en", ""))
         reference_en_status = str(row.get("reference_en_status", "not_requested"))
-        current[(source, style_hint, source_mode, reference_en, reference_en_status)] = {
+        context = row.get("ui_context")
+        current[(source, style_hint, source_mode, reference_en, reference_en_status, _usage_key(context))] = {
             "source": source,
+            **({"ui_context": context} if context else {}),
             "translation": responses[row_id],
             "text_type": row.get("text_type", ""),
             "term_hits": row.get("term_hits") or [],

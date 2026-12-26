@@ -776,31 +776,22 @@ class OpenAICompatibleClient:
         # Preserve malformed entries as unbound, never assign them by array position.
         result = [row if isinstance(row, dict) else {} for row in result]
         for row in result:
+            row.pop("rejected_model_decision", None)  # Controller evidence, never a model field.
             key = (str(row.get("review_key")), str(row.get("lang")).upper())
             reading = readings.get(key)
             if reading:
                 row["independent_target_reading"] = reading
             original = next((item for item in suggestions if (str(item["review_key"]), str(item["lang"]).upper()) == key), None)
-            if original and str(row.get("decision")).upper() in {"ACCEPT", "REVISE"}:
-                if str(row["decision"]).upper() == "ACCEPT":
-                    if row.get("final") is not None and row["final"] != original["suggested"]:
-                        # Let per-cell validation reject the echo without a paid rereading.
-                        continue
-                    row["final"] = original["suggested"]
-                from utils.semantic_regression import known_semantic_regressions
-
-                regressions = known_semantic_regressions(original, key[1], str(row.get("final") or ""))
-                if regressions:
-                    row["rejected_model_decision"] = dict(row)
-                    row.update(decision="REVERT", final=original.get("current", ""),
-                               reason="Known semantic regression blocked: " + ", ".join(regressions))
-                    row.pop("semantic_check", None)
+            if original and str(row.get("decision")).upper() == "ACCEPT" and row.get("final") is None:
+                row["final"] = original["suggested"]
         return result
 
     def audit_batch(
         self,
         suggestions: list[dict[str, object]],
     ) -> list[dict[str, object]]:
+        from utils.semantic_regression import known_semantic_regressions
+
         def key(row):
             return str(row.get('review_key')), str(row.get('lang')).upper()
 
@@ -829,6 +820,13 @@ class OpenAICompatibleClient:
             selected = original.get('current') if decision == 'REVERT' else row.get('final')
             if decision == 'ACCEPT' and selected != original['suggested']:
                 continue
+            # A blocked selection may nominate current for the existing blind recheck,
+            # but must never become a controller-authored audit verdict.
+            if decision in {'ACCEPT', 'REVISE'} and isinstance(selected, str) and (
+                    regressions := known_semantic_regressions(original, cell[1], selected)):
+                selected = original.get('current')
+                row = {'decision': 'REVERT', 'rejected_model_decision': row,
+                       'reason': 'Known semantic regression blocked: ' + ', '.join(regressions)}
             if decision in {'ACCEPT', 'REVISE', 'REVERT'} and isinstance(selected, str) and selected.strip() and readings[cell]['text'] != selected:
                 changed[cell] = {**original, 'prior_audit': {**row, 'final': selected}}
         if not changed:
