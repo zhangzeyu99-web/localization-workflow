@@ -9,6 +9,12 @@
 
 最终交付以本 harness 为统一 gate。`process_language.py` 可以继续负责机审、自动修复和报告生成，但不能单独作为最终放行依据。
 
+## 富文本显示和变量保护
+
+`strip_tags_and_vars` 提取玩家可见文字。`#{…}` 与 `#L{…}` 共用花括号配对，键中嵌套的逗号不分隔正文。外层残缺时仍识别后续完整宏。`extract_vars` 保留两类宏各自的变量和容错规则，切勿用显示文本代替原串核对变量。
+
+运行 `python -m pytest -q tests/test_text_normalize.py tests/test_quality_harness.py` 检查相邻宏、残缺外层、转义和大小写。性能比较要分别看普通文字、密集宏和嵌套宏。已知带小写嵌套键的句首仍可能触发 `leading_lowercase`，保持原提示并结合语境复核。
+
 ## 当前回归问题库
 
 用于固定以下质量回归类型：

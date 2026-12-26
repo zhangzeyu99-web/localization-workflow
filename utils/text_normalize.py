@@ -23,6 +23,7 @@ GENERIC_BBCODE_TAG_PATTERN = re.compile(r'\[/?(?:b|i|u|size|color|c|s)(?:=[^\]]+
 NEWLINE_TAG = re.compile(r'\\n')
 STRIP_TAGS = re.compile(r'\[/?color[^\]]*\]|</?color(?:=[^>]+)?>|\{[^}]+\}|\[(?!/?color\b)(?:[A-Za-z]+\d+|\d+)\]|\[/?(?:b|i|u|size|color|c|s)(?:=[^\]]+)?\]', re.IGNORECASE)
 _CORE_SOURCE_TOKEN_PATTERN = re.compile(r'\{[^}]+\}|\[(?!/?color\b)(?:[A-Za-z]+\d+|\d+)\]|\[/?[A-Za-z]+(?:=[^\]]+)?\]|</?color(?:=[^>]+)?>|\\n|\n')
+_WHITESPACE = re.compile(r'\s+')
 _TITLE_BRACKET_PATTERN = re.compile(r'[【】]')
 _FULLWIDTH_PAREN_PATTERN = re.compile(r'[（）]')
 
@@ -56,7 +57,9 @@ _PROMOTED_STAT_TRANSLATION_PATTERN = re.compile(
 
 def normalize_escapes(text: str) -> str:
     """Remove backslash escapes (e.g. \\_ -> _, \\! -> !) for consistent comparison."""
-    normalized = _BACKSLASH_ESCAPE.sub(r'\1', str(text)).translate(_FULLWIDTH_BRACE_MAP)
+    normalized = str(text)
+    if not normalized.isascii() or '\\' in normalized:
+        normalized = _BACKSLASH_ESCAPE.sub(r'\1', normalized).translate(_FULLWIDTH_BRACE_MAP)
     return _PLACEHOLDER_COMMA_SPACE.sub(r'{\1,\2', normalized)
 
 
@@ -64,8 +67,8 @@ def strip_tags_and_vars(text: str) -> str:
     """Remove BBCode tags and placeholder tokens."""
     normalized = _replace_rich_text_macros(normalize_escapes(str(text)))
     t = STRIP_TAGS.sub(' ', normalized)
-    t = NEWLINE_TAG.sub(' ', t).replace('\n', ' ')
-    return re.sub(r'\s+', ' ', t).strip()
+    t = t.replace(r'\n', ' ')
+    return _WHITESPACE.sub(' ', t).strip()
 
 
 def extract_vars(text: str) -> list[str]:
@@ -74,15 +77,17 @@ def extract_vars(text: str) -> list[str]:
 
 
 def _find_matching_brace(text: str, open_index: int) -> int:
-    depth = 0
-    for index in range(open_index, len(text)):
-        char = text[index]
-        if char == '{':
-            depth += 1
-        elif char == '}':
-            depth -= 1
-            if depth == 0:
-                return index
+    # Inner braces need at least this many closing characters.
+    nested = 0
+    start = open_index + 1
+    while (end := text.find('}', start + nested)) >= 0:
+        if nested:
+            nested -= text.count('}', start, end)
+        nested += text.count('{', start, end)
+        if not nested:
+            return end
+        nested -= 1
+        start = end + 1
     return -1
 
 
@@ -149,33 +154,29 @@ def _extract_protected_tokens(text: str) -> list[str]:
     return tokens
 
 
+_RICH_MACRO = re.compile(r'#L?\{')
+
+
 def _replace_rich_text_macros(text: str) -> str:
+    if '}' not in text:
+        return text
     chunks: list[str] = []
-    index = 0
-    while index < len(text):
-        if text.startswith('#{', index):
-            brace_index = index + 1
-            end = _find_matching_brace(text, brace_index)
-            if end >= 0:
-                _, payload = _split_macro_payload(text[brace_index + 1:end])
-                chunks.append(' ')
-                chunks.append(payload)
-                chunks.append(' ')
-                index = end + 1
-                continue
-        if text.startswith('#L{', index):
-            brace_index = index + 2
-            end = _find_matching_brace(text, brace_index)
-            if end >= 0:
-                _, payload = _split_macro_payload(text[brace_index + 1:end])
-                chunks.append(' ')
-                chunks.append(payload)
-                chunks.append(' ')
-                index = end + 1
-                continue
-        chunks.append(text[index])
-        index += 1
-    return ''.join(chunks)
+    # Unclosed prefixes can still contain valid macros.
+    cursor = scan = 0
+    while match := _RICH_MACRO.search(text, scan):
+        start, scan = match.span()
+        del match
+        end = _find_matching_brace(text, scan - 1)
+        if end < 0:
+            continue
+        key, _, payload = text[scan:end].partition(',')
+        if '{' in key:
+            _, payload = _split_macro_payload(text[scan:end])
+        chunks.append(text[cursor:start])
+        chunks.append(payload)
+        cursor = scan = end + 1
+    chunks.append(text[cursor:])
+    return ' '.join(chunks)
 
 
 def extract_bbcode_opens(text: str) -> list[str]:
