@@ -31,7 +31,8 @@ from utils.large_text_multilingual_pack import (
 from utils.relay_runtime import MAX_API_CONCURRENCY, RelayRuntime, atomic_json, concurrency, task_lock
 from utils.large_text_multilingual_proofread import AuditClient, ReviewClient, run_deep_proofread
 from utils.large_text_residue_repair import repair_cache_residue
-from utils.large_text_multilingual_runner import build_manifest, full_review_evidence, load_manifest, save_manifest
+from utils.large_text_multilingual_runner import _file_version, build_manifest, full_review_evidence, load_manifest, save_manifest
+from utils.workflow_order_binding import service_identity, service_versions, verify_client
 from utils.xlsx_translation_writeback import verify_translation_cache, write_translation_workbooks
 from utils.quality_harness import scan_cache_surface
 
@@ -125,9 +126,24 @@ def _readback_targets(directory: Path, cache: Path, languages: list[str], task: 
 
 
 def run_pipeline(*, task_dir: Path, api_concurrency: int = 4, retry_failed: bool = False,
-                 style_hint_file: Path | None = None, **kwargs) -> PipelineResult:
+                 style_hint_file: Path | None = None, order: Path | None = None, actor: str | None = None,
+                 order_revision: int | None = None, diagnosis: Path | None = None,
+                 _resuming: bool = False, **kwargs) -> PipelineResult:
+    from utils.workflow_order import execution
+
     concurrency(api_concurrency)
     kwargs.setdefault("proofread_mode", "full")
+    if order:
+        order = order.resolve(strict=True)
+        if kwargs["proofread_mode"] != "full" or kwargs.get("audit_policy", "all") != "all":
+            raise ValueError("coordinated native translation requires full/all")
+        task_dir = task_dir.resolve()
+        for key in ("inputs", "history_dirs"):
+            kwargs[key] = [Path(p).resolve() for p in kwargs.get(key, [])]
+        for key in ("term_base", "glossary_receipt", "relay_config", "review_relay_config",
+                    "audit_relay_config", "delivery_dir", "lqa_evidence"):
+            if kwargs.get(key) is not None:
+                kwargs[key] = Path(kwargs[key]).resolve()
     style_hint_path = Path(style_hint_file).resolve() if style_hint_file is not None else None
     style_hint = load_style_hint(style_hint_path)
     work_dir = task_dir / "_work" / "large_text_multilingual"
@@ -137,8 +153,10 @@ def run_pipeline(*, task_dir: Path, api_concurrency: int = 4, retry_failed: bool
         if not ((work_dir / "run_config.json").is_file() and (work_dir / "prepare_stats.json").is_file()
                 and _legacy_mode(work_dir / "large_text_multilingual_manifest.json") == "full"):
             raise ValueError("review mode requires proofreading; use the ordinary CLI for basic QA")
-    with task_lock(work_dir):
-        runtime = RelayRuntime(work_dir, limit=api_concurrency, retry_failed=retry_failed)
+    scope = kwargs.get("inputs") if kwargs["proofread_mode"] == "full" else None
+    with execution(work_dir, order, actor, order_revision, resuming=_resuming, retry_failed=retry_failed,
+                   managed_inputs=scope,
+                   languages=kwargs.get("target_langs", ()), diagnosis=diagnosis) as binding, task_lock(work_dir):
         config = {key: value for key, value in kwargs.items()
                   if key not in {"translation_client", "reviewer", "auditor"}}
         config.update(task_dir=task_dir, api_concurrency=api_concurrency)
@@ -153,8 +171,13 @@ def run_pipeline(*, task_dir: Path, api_concurrency: int = 4, retry_failed: bool
                 snapshot.append({'path': str(Path(path).resolve()), 'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns})
         saved_config = work_dir / 'run_config.json'
         reuse_prepared = saved_config.exists()
+        services = service_identity(serializable) if binding else None
         if saved_config.exists():
             previous = json.loads(saved_config.read_text(encoding='utf-8'))
+            if previous.get("order") != binding:
+                raise ValueError("order binding changed; inspect original run")
+            if binding and previous.get("services") != services:
+                raise ValueError("relay service changed before recovery")
             if previous.get('style_hint', '') != style_hint:
                 raise ValueError('project style hint changed; use a new task directory, existing checkpoints preserved')
             if previous.get('source_snapshot') != snapshot:
@@ -167,6 +190,8 @@ def run_pipeline(*, task_dir: Path, api_concurrency: int = 4, retry_failed: bool
                                    ('retranslate_marked', False), ('target_langs', []), ('lqa_scope', None)]:
                 if previous['arguments'].get(field, default) != serializable.get(field, default):
                     raise ValueError(f'task binding changed: {field}; use a new task directory')
+        # Do not reopen exhausted budgets before validating the original input and task.
+        runtime = RelayRuntime(work_dir, limit=api_concurrency, retry_failed=False)
         try:
             previous_result = work_dir / 'pipeline_result.json'
             previous_manifest = work_dir / 'large_text_multilingual_manifest.json'
@@ -190,9 +215,17 @@ def run_pipeline(*, task_dir: Path, api_concurrency: int = 4, retry_failed: bool
                         accepted[field] = Path(accepted[field])
                     return PipelineResult(**accepted)
             # A completed delivery's Excel receipt binds the original config modification time.
-            atomic_json(saved_config, {'arguments': serializable, 'source_snapshot': snapshot, 'style_hint': style_hint})
+            record = {'arguments': serializable, 'source_snapshot': snapshot, 'style_hint': style_hint}
+            if binding:
+                record.update(order=binding, services=services, service_versions=service_versions(serializable))
+            if not binding or not reuse_prepared:
+                atomic_json(saved_config, record)
+            if retry_failed and not binding:
+                runtime.reopen_exhausted()
             result = _run_pipeline(task_dir=task_dir, runtime=runtime, reuse_prepared=reuse_prepared,
-                                   style_hint=style_hint, **kwargs)
+                                   style_hint=style_hint, order=order, services=services,
+                                   config_version=_file_version(saved_config) if binding else None,
+                                   retry_failed=retry_failed, **kwargs)
             atomic_json(work_dir / 'pipeline_result.json', json.loads(json.dumps(asdict(result), default=str)))
             return result
         finally:
@@ -207,8 +240,12 @@ def _legacy_mode(manifest_path: Path) -> str:
 
 
 def resume_pipeline(manifest_path: Path, *, retry_failed: bool = False,
-                    api_concurrency: int | None = None) -> PipelineResult:
+                    api_concurrency: int | None = None, order: Path | None = None, actor: str | None = None,
+                    order_revision: int | None = None, diagnosis: Path | None = None) -> PipelineResult:
     config = json.loads((manifest_path.parent / 'run_config.json').read_text(encoding='utf-8'))['arguments']
+    if (Path(config["task_dir"]) / "_work" / "large_text_multilingual" /
+            "large_text_multilingual_manifest.json").resolve() != manifest_path.resolve():
+        raise ValueError("resume requires the original manifest and working directory")
     if "proofread_mode" not in config:
         config["proofread_mode"] = _legacy_mode(manifest_path)
     for name in ('task_dir', 'term_base', 'glossary_receipt', 'relay_config', 'review_relay_config',
@@ -218,8 +255,11 @@ def resume_pipeline(manifest_path: Path, *, retry_failed: bool = False,
     for name in ('inputs', 'history_dirs'):
         config[name] = [Path(path) for path in config.get(name, [])]
     if api_concurrency is not None:
+        if order and api_concurrency > config["api_concurrency"]:
+            raise ValueError("recovery cannot increase a reserved concurrency allowance")
         config['api_concurrency'] = api_concurrency
-    return run_pipeline(**config, retry_failed=retry_failed)
+    return run_pipeline(**config, retry_failed=retry_failed, order=order, actor=actor,
+                        order_revision=order_revision, diagnosis=diagnosis, _resuming=True)
 
 
 def _run_pipeline(
@@ -248,6 +288,10 @@ def _run_pipeline(
     retranslate_marked: bool = False,
     runtime: RelayRuntime | None = None,
     reuse_prepared: bool = False,
+    order: Path | None = None,
+    config_version: dict | None = None,
+    services: dict | None = None,
+    retry_failed: bool = False,
     style_hint: str = "",
     lqa_evidence: Path | None = None,
     lqa_scope: str | None = None,
@@ -322,6 +366,9 @@ def _run_pipeline(
             'rejected_terms': glossary_acceptance['rejected_terms'],
         }
         save_manifest(manifest)
+    if order:
+        from utils.workflow_order import bind_prepared
+        bind_prepared(order, manifest_path, config_version)
     shared_client = translation_client
     if shared_client is None:
         if relay_config is None:
@@ -329,6 +376,16 @@ def _run_pipeline(
         shared_client = OpenAICompatibleClient(relay_config, runtime=runtime)
     elif isinstance(shared_client, OpenAICompatibleClient) and runtime is not None:
         shared_client.runtime = runtime
+    if order:
+        verify_client(shared_client, "relay_config", services)
+        reviewer = reviewer or (OpenAICompatibleClient(review_relay_config, runtime=runtime)
+                                if review_relay_config else shared_client)
+        auditor = auditor or (OpenAICompatibleClient(audit_relay_config, runtime=runtime)
+                              if audit_relay_config else shared_client)
+        verify_client(reviewer, "review_relay_config", services)
+        verify_client(auditor, "audit_relay_config", services)
+        if retry_failed:
+            runtime.reopen_exhausted()
     if task_mode == 'review':
         existing_rows = _read_jsonl(pack.items_jsonl)
         marked_keys = {row['key'] for row in existing_rows if retranslate_marked and row.get('retranslate_marked')}

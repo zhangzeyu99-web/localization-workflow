@@ -183,10 +183,13 @@ class RelayRuntime:
                     self.success_streak = pressure["successes"]
                     self.slow_recovery = pressure.get("slow_recovery", self.rate_streak > 1)
             if retry_failed:
-                exhausted = [key for key, count in self.attempts.items() if count >= max_attempts]
-                self._append({"event": "reset_exhausted", "keys": exhausted})
-                for key in exhausted:
-                    self.attempts[key] = 0
+                self.reopen_exhausted()
+
+    def reopen_exhausted(self) -> None:
+        exhausted = [key for key, count in self.attempts.items() if count >= self.max_attempts]
+        self._append({"event": "reset_exhausted", "keys": exhausted})
+        for key in exhausted:
+            self.attempts[key] = 0
 
     def replay_event(self, event: dict) -> None:
         self._account(event)

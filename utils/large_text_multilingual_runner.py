@@ -393,11 +393,12 @@ def _verify_review_targets(initial: Path, final: Path, languages: list[str], cel
         raise ValueError("review evidence includes unbound cells")
 
 
-def full_review_evidence(manifest: dict, cache: Path, cells: int, *, rescan: bool = False) -> list[dict]:
+def full_review_evidence(manifest: dict, cache: Path, cells: int, *, rescan: bool = False,
+                         base: Path = Path(".")) -> list[dict]:
     """Bind both review stages to this task, including KEEP and structured slots."""
     from utils.editorial_focus import review_coverage
 
-    root = Path(manifest["work_dir"]).resolve() / "deep_proofread"
+    root = (base / manifest["work_dir"]).resolve() / "deep_proofread"
     summary = root / "proofread_apply_summary.json"
     first, second = root / "review_suggestions.jsonl", root / "audit_decisions.jsonl"
     initial = root.parent / "initial_cache.jsonl"
@@ -419,9 +420,9 @@ def full_review_evidence(manifest: dict, cache: Path, cells: int, *, rescan: boo
     coverage = review_coverage("full", cells, proof, requested_policy="all")
     if (inputs.get("proofread_mode") != "full" or inputs.get("audit_policy", "all") != "all"
             or coverage["level"] != "full_two_pass" or manifest.get("review_coverage") != coverage
-            or Path(manifest["artifacts"].get("initial_cache") or "").resolve() != initial
-            or Path(manifest["artifacts"].get("proofread_summary") or "").resolve() != summary
-            or any(Path(proof.get(k) or "").resolve() != p.resolve() for k, p in (
+            or (base / (manifest["artifacts"].get("initial_cache") or "")).resolve() != initial
+            or (base / (manifest["artifacts"].get("proofread_summary") or "")).resolve() != summary
+            or any((base / (proof.get(k) or "")).resolve() != p.resolve() for k, p in (
                 ("final_cache", cache), ("suggestions_jsonl", first), ("audit_jsonl", second)))
             or cache.resolve() != root / "final_cache.jsonl"
             or any(v["mtime_ns"] > versions[0]["mtime_ns"] for v in versions[1:])
@@ -469,27 +470,44 @@ def full_review_evidence(manifest: dict, cache: Path, cells: int, *, rescan: boo
     return verified
 
 
+def _evidence_base(manifest: dict, manifest_path: Path) -> Path:
+    """Reconstruct a legacy launch directory only from an exact relative manifest suffix."""
+    work = Path(manifest["work_dir"])
+    if work.is_absolute():
+        return Path(".")
+    actual = manifest_path.resolve(strict=True)
+    recorded = Path(manifest["manifest_path"])
+    if (work.anchor or ".." in work.parts or not work.parts or recorded != work / MANIFEST_NAME
+            or len(actual.parts) <= len(recorded.parts)):
+        raise ValueError("ambiguous relative native manifest")
+    base = actual.parents[len(recorded.parts) - 1]
+    if (base / recorded).resolve(strict=True) != actual:
+        raise ValueError("relative manifest does not match its original location")
+    return base
+
+
 def _excel_binding(manifest_path: Path) -> tuple:
     """Derive expected files from the run, not from a potentially partial receipt."""
     manifest_path = manifest_path.resolve(strict=True)
     root = manifest_path.parent
     manifest = load_manifest(manifest_path)
+    base = _evidence_base(manifest, manifest_path)
     config_path = root / "run_config.json"
     config = read_json(config_path)
     snapshots = config["source_snapshot"]
     count = len(config["arguments"]["inputs"])
     languages = manifest["inputs"]["target_languages"]
-    if (Path(manifest["work_dir"]).resolve() != root or not workflow_status(manifest)["delivery"]["complete"]
+    if ((base / manifest["work_dir"]).resolve() != root or not workflow_status(manifest)["delivery"]["complete"]
             or not count or len(snapshots) < count or not languages or len(set(languages)) != len(languages)):
         raise ValueError("Excel acceptance requires a completed native pipeline and its source snapshot")
     sources = [Path(item["path"]) for item in snapshots[:count]]
     artifacts = manifest["artifacts"]
-    cache = Path(artifacts.get("final_cache") or artifacts["initial_cache"]).resolve(strict=True)
-    directory = Path(manifest["delivery_dir"]).resolve(strict=True)
+    cache = (base / (artifacts.get("final_cache") or artifacts["initial_cache"])).resolve(strict=True)
+    directory = (base / manifest["delivery_dir"]).resolve(strict=True)
     files = [directory / source.name for source in sources] + [directory / "QA摘要.xlsx"]
     gate = read_json(root / "readback_gate.json")
     bound = gate["cache_readback"]
-    if (not cache.is_relative_to(root) or Path(bound["cache_jsonl"]).resolve() != cache
+    if (not cache.is_relative_to(root) or (base / bound["cache_jsonl"]).resolve() != cache
             or gate.get("readback_verified") is not True or gate.get("hard_blockers") != 0
             or bound.get("cache_matches_delivery") is not True or bound.get("hard_blockers") != 0
             or bound.get("target_languages") != languages or gate.get("target_languages", languages) != languages
@@ -497,7 +515,7 @@ def _excel_binding(manifest_path: Path) -> tuple:
             or bound.get("checked_target_cells", gate["checked_target_cells"]) != gate["checked_target_cells"]):
         raise ValueError("native cache and readback scope mismatch")
     if manifest.get("review_evidence") is not None:
-        full_review_evidence(manifest, cache, gate["checked_target_cells"])
+        full_review_evidence(manifest, cache, gate["checked_target_cells"], base=base)
     paths = [manifest_path, config_path, cache, *files, *(Path(item["path"]) for item in snapshots)]
     versions = [_file_version(p) for p in paths]
     if versions[-len(snapshots):] != snapshots:
@@ -534,7 +552,8 @@ def standard_review_status(manifest_path: Path, *, rescan: bool = False) -> dict
         if rescan or manifest.get("review_evidence") is None:
             # Legacy native runs must supply the original evidence, never a synthetic count.
             _, _, cache, langs, bound, _ = _excel_binding(manifest_path)
-            full_review_evidence(manifest, cache, bound["checked_rows"] * len(langs), rescan=True)
+            full_review_evidence(manifest, cache, bound["checked_rows"] * len(langs), rescan=True,
+                                 base=_evidence_base(manifest, manifest_path))
         return {"verified": True, "scope": "native_only", "coverage": manifest["review_coverage"]}
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         return {"verified": False, "reason": str(exc)}
@@ -552,7 +571,7 @@ def verify_excel_delivery(manifest_path: Path) -> dict:
     if result["hard_blockers"] or not result["checked_target_cells"]:
         raise ValueError(f"source/cache readback failed: {result['issues'][:3]}")
     # The first readback may use Windows' short path for the same task folder.
-    if {**bound, "cache_jsonl": str(Path(bound["cache_jsonl"]).resolve(strict=True))} != result:
+    if {**bound, "cache_jsonl": str(cache)} != result:
         raise ValueError("native cache readback scope changed")
     readback = verify_excel_values(files)
     if inputs != _excel_binding(manifest_path)[-1]:
@@ -801,12 +820,22 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--source-mode", choices=["cn", "cn+en", "en"], default="cn")
     run.add_argument("--style-hint-file", type=Path, help="UTF-8 project meaning, terminology and style guidance")
     run.add_argument("--out", type=Path)
+    for command in (run, resume, report):
+        command.add_argument("--order", type=Path, help="Shared order.json for a new coordinated run")
+        command.add_argument("--actor", help="Current acknowledged owner")
+        command.add_argument("--order-revision", type=int, help="Observed order revision before claiming this run")
+    resume.add_argument("--diagnosis", type=Path, help="Local fix evidence; required before reopening failed work")
     pack.add_argument("--task-mode", choices=["translate", "review"], default="translate")
     for entry in (run, pack):
         entry.add_argument("--lqa-evidence", type=Path, help="Confirmed local LQA feedback JSON, never a writeback grant")
         entry.add_argument("--lqa-scope", help="Exact project@build@locale of the observed UI")
 
     args = parser.parse_args(argv)
+    if args.command in {"prepare", "prepare-pack", "record-smoke"}:
+        root = args.manifest.parent if args.command == "record-smoke" else args.work_dir
+        config = root / "run_config.json"
+        if (root / "task.lock").exists() or (config.exists() and read_json(config).get("order")):
+            raise ValueError("cannot replace an active or coordinated native run")
     if args.command == "prepare-pack":
         from dataclasses import asdict
 
@@ -888,6 +917,12 @@ def main(argv: list[str] | None = None) -> int:
         progress = args.manifest.parent / 'relay_progress.json'
         if progress.exists():
             payload['relay'] = read_json(progress)
+        from utils.workflow_order import native_link
+        link = payload["coordination"] = native_link(args.manifest)
+        if "order" in link:
+            payload["delivery"].update(report_now=link["report_now"], report_alerts=link["alerts"],
+                                       next_report_at=link["next_report_at"], promised_by=link["promised_by"],
+                                       report_overdue="checkpoint_due" in link["alerts"])
         write_or_print(payload, args.out)
         return 0
     if args.command == "verify-standard":
@@ -902,6 +937,15 @@ def main(argv: list[str] | None = None) -> int:
         write_or_print(queue_status(read_json(args.queue)), args.out)
         return 0
     if args.command == "record-report":
+        from utils.workflow_order import native_link, update
+        link = native_link(args.manifest)
+        if link["phase"] != "unbound" or args.order:
+            if not args.order or str(args.order.resolve()) != link.get("order") or args.acceptance_history:
+                raise ValueError("report against the original coordinated order, not an individual batch")
+            update(args.order, "report", args.actor, args.order_revision, reason=args.reason,
+                   promised_by=args.promised_by, next_report_at=args.next_report_at)
+            write_or_print(native_link(args.manifest), args.out)
+            return 0
         deadline = datetime.fromisoformat(args.next_report_at.replace('Z', '+00:00'))
         if deadline.tzinfo is None or deadline <= datetime.now().astimezone():
             raise ValueError('next report time must be in the future with an explicit timezone')
@@ -940,7 +984,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "resume":
         from dataclasses import asdict
         from utils.large_text_multilingual_pipeline import resume_pipeline
-        result = resume_pipeline(args.manifest, retry_failed=args.retry_failed, api_concurrency=args.api_concurrency)
+        result = resume_pipeline(args.manifest, retry_failed=args.retry_failed, api_concurrency=args.api_concurrency,
+                                 order=args.order, actor=args.actor, order_revision=args.order_revision,
+                                 diagnosis=args.diagnosis)
         write_or_print({key: str(value) if isinstance(value, Path) else value for key, value in asdict(result).items()}, args.out)
         return 0
     if args.command == "reconcile":
@@ -965,6 +1011,7 @@ def main(argv: list[str] | None = None) -> int:
         from utils.large_text_multilingual_pipeline import run_pipeline
 
         result = run_pipeline(
+            order=args.order, actor=args.actor, order_revision=args.order_revision,
             inputs=args.input,
             term_base=args.term_base,
             history_dirs=args.history_dir,
