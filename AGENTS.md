@@ -52,6 +52,7 @@ V2 默认 `--audit-policy all`，只有允许抽检的任务才使用 `risk_tier
 
 - 先确认源文件、目标语言、术语版本、保护范围和交付位置。按本文件和项目规则选路线，命中专项任务再读对应规范。大文本或全量深校查 `docs/LARGE_TEXT_MULTILINGUAL_WORKFLOW_V2.md` 的适用范围和对应模式，已有译文仅做基础 QA 时用普通 CLI。
 - 新线程先读 `docs/workflow-execution-thread-handoff.md` 的交接必核和 `docs/WORKFLOW_OPTIMIZATION_LOG.md` 最新适用的 `validated` 条目，核实当前分支已包含相应实现；接续旧任务、追溯故障时再按主题查对应段落。
+- 富文本显示与变量提取有不同的容错规则，见[质量回归说明](docs/quality-harness.md#富文本显示和变量保护)。
 - 工作流优化只有在回归测试和真实任务/等价端到端证据都通过后，才允许标记为有效并追加到 `docs/WORKFLOW_OPTIMIZATION_LOG.md`。
 - 每条有效优化必须记录触发问题、实施改动、验收证据、生效范围、回滚边界、剩余风险和代码版本；不得只在当前线程口头总结。
 - 优化改变默认入口、任务路由、质量门禁或 subagent/API 边界时，必须同步更新 `AGENTS.md`、`docs/workflow-execution-thread-handoff.md` 和对应专项文档，确保其他线程按仓库文件即可执行。
