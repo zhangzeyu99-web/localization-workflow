@@ -103,12 +103,27 @@ def split_purpose(value: str) -> tuple[str, str]:
     return parts[0].strip().casefold(), parts[1].strip() if len(parts) > 1 else ""
 
 
+def known_label(value) -> bool:
+    return (isinstance(value, (str, int)) and not isinstance(value, bool)
+            and not re.fullmatch(r"(?:[?？\-]+|unknown(?: scene)?|n/?a|tbd|未知(?:场景|角色|说话人)?|不详|未标注|未提供|待定)?",
+                                 str(value).strip(), re.I))
+
+
 def source_context(row: dict):
     """Keep an explicit top-level type when building V2 signatures and request rows."""
     raw = row.get("context") or ""
+    if isinstance(raw, dict) and not known_label(raw.get("scene")) and is_spoken_turn(row):
+        # Old packs may still carry synthetic neighbours for a placeholder scene.
+        if "scene" in raw:
+            raw = {k: v for k, v in raw.items() if k not in {"previous_turn", "next_turn"}}
+        if row.get("source_file") and row.get("sheet") and type(row.get("row")) is int:
+            # Keep unlinked turns distinct through request, review and projected checkpoint keys.
+            position = [str(row["source_file"]).replace("\\", "/").rsplit("/", 1)[-1],
+                        row["sheet"], row["row"], row.get("id")]
+            raw = {**raw, "unlinked_turn": position}
     if not row.get("text_type"):
         return raw
-    context, value = purpose_fields(row)
+    context, value = purpose_fields({**row, "context": raw})
     return {**context, "text_type": value}
 
 

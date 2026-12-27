@@ -197,7 +197,7 @@ def _build_report_sheets(
     reviewed = ai_reviewed_ids or set()
     focus = focus_plan([
         dict(id=s.row_id, cn=s.original, text_type=s.text_type or s.name_type, is_ui=s.is_ui,
-             source_mode=s.source_mode, reference_en=s.reference_en,
+             source_mode=s.source_mode, reference_en=s.reference_en, context=s.ui_context,
              reference_en_status=s.reference_en_status, translations={lang: s.fixed_translation})
         for s in states.values()
     ])

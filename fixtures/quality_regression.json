@@ -14,6 +14,18 @@
     {"name":"intent-restored","phase":"audit","context":"对白","current":"I promise.","response":{"final":"I'll give it a try.","reason":"The speaker only commits to trying."},"expected":[]}
   ],
   "product_contract_cases": [
+    {"name":"access-is-not-completion","cn":"解锁赛季进度","lang":"PT","target":"Conclua o progresso da temporada","expected":["semantic_action_condition_missing"]},
+    {"name":"access-after-completion","cn":"完成挑战后解锁赛季进度","lang":"PT","target":"Conclua o desafio para desbloquear o progresso da temporada","expected":[]},
+    {"name":"added-rarity","cn":"代币可兑换任意卡片。","lang":"ES","target":"Canjea fichas por cualquier carta rara.","expected":["semantic_action_condition_missing"]},
+    {"name":"inclusive-rarities","cn":"代币可兑换任意卡片。","lang":"ES","target":"Canjea fichas por cualquier carta, incluso una rara.","expected":[]},
+    {"name":"optional-quest-made-mandatory","cn":"领奖无需先完成每日任务","lang":"IDN","target":"Misi harian wajib diselesaikan untuk mengeklaim hadiah.","expected":["semantic_action_condition_missing"]},
+    {"name":"quest-not-required","cn":"领奖无需先完成每日任务","lang":"IDN","target":"Misi harian tidak wajib diselesaikan untuk mengeklaim hadiah.","expected":[]},
+    {"name":"slot-still-available","cn":"次数耗尽后，本轮无法再抽中该格。","lang":"EN","target":"The slot has reached its limit. You can still land on it this round.","expected":["semantic_action_condition_missing"]},
+    {"name":"slot-next-round","cn":"次数耗尽后，本轮无法再抽中该格。","lang":"EN","target":"The slot has reached its limit. You can land on it again next round.","expected":[]},
+    {"name":"outgoing-instead-of-incoming","cn":"减少英雄受到的伤害","lang":"PT","target":"Reduz o dano causado pelos heróis.","expected":["semantic_action_condition_missing"]},
+    {"name":"incoming-with-explicit-agent","cn":"减少英雄受到的伤害","lang":"PT","target":"Reduz o dano causado aos heróis.","expected":[]},
+    {"name":"late-payout","cn":"购买后立即领取奖励","lang":"PT","target":"Compre e receba a recompensa amanhã.","expected":["semantic_action_condition_missing"]},
+    {"name":"immediate-not-tomorrow","cn":"购买后立即领取奖励","lang":"PT","target":"Compre e receba a recompensa agora, não amanhã.","expected":[]},
     {"name":"half-price-conflict","cn":"限时半价订阅","lang":"EN","target":"Subscribe at full price","expected":["semantic_price_changed"]},
     {"name":"half-price-comparison","cn":"限时半价订阅","lang":"EN","target":"Subscribe at half price instead of at full price","expected":[]},
     {"name":"half-price-pt","cn":"半价购买礼包","lang":"PT","target":"Compre o pacote pelo preço integral","expected":["semantic_price_changed"]},

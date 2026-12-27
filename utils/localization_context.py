@@ -5,7 +5,7 @@ from collections import Counter, defaultdict
 import json
 from pathlib import Path
 
-from utils.localization_quality_policy import is_spoken_turn, split_purpose
+from utils.localization_quality_policy import is_spoken_turn, known_label, split_purpose
 from utils.localization_tradeoffs import COMPACT_ROLES, copy_role
 
 
@@ -59,7 +59,7 @@ def add_scene_context(rows: list[dict]) -> None:
     # Translation sees only immediately adjacent lines in the same explicit scene.
     for index, row in enumerate(rows):
         ctx = row["context"]
-        if not isinstance(ctx, dict) or ctx.get("type") != "dialogue" or not ctx.get("scene"):
+        if not isinstance(ctx, dict) or ctx.get("type") != "dialogue" or not known_label(ctx.get("scene")):
             continue
         for delta, name in ((-1, "previous_turn"), (1, "next_turn")):
             if not 0 <= index + delta < len(rows):

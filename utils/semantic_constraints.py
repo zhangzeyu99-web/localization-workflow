@@ -4,7 +4,10 @@ Findings block acceptance and require correction or contextual review. They do
 not claim to establish semantic equivalence for unrestricted natural language.
 """
 import re
+from utils.player_relations import contrary_reading, player_relations
 from utils.quantity_guard import visible_text
+from utils.structured_text_template import parse_template, tokenize_template
+from utils.text_normalize import GENERIC_BBCODE_TAG_PATTERN
 
 ENTITY_WORDS = {
     '编队': {'en': r'formation|squad', 'es': r'formación|escuadrón', 'pt': r'formação|esquadrão'},
@@ -131,14 +134,41 @@ _QUIT_BARE = {
 }
 
 
-def gameplay_facts(source: str) -> dict[str, str]:
+_INLINE_STYLE = re.compile(r"</?(?:b|i|u|s|font|color|c|size|outline|strong|em)(?=[\s=>])", re.I)
+
+
+def mechanic_text(value: str) -> str:
+    """Inline styles are zero-width. Never join across variables, icons or line breaks."""
+    value = str(value or "")
+    if "<" in value:
+        try:
+            parts = tokenize_template(value)
+        except ValueError:
+            return visible_text(value)  # Malformed markup belongs to structural checks.
+        value = "".join(p.value for p in parts if p.kind == "text" or not _INLINE_STYLE.match(p.value))
+    if "[" in value:
+        value = GENERIC_BBCODE_TAG_PATTERN.sub("", value)
+    return visible_text(value)
+
+
+def is_text_fragment(row: dict) -> bool:
+    context = row.get("context")
+    return bool(row.get("template_segment") is True or ":segment:" in str(row.get("review_key", ""))
+                or row.get("segment_source_context") or (
+        isinstance(context, dict) and ("segment_context" in context or "segment_source_context" in context)))
+
+
+def gameplay_facts(source: str, *, partial: bool = False) -> dict[str, str]:
     """Describe only propositions anchored in the current source, never a reference or a note."""
-    return _visible_facts(visible_text(source))
+    return _visible_facts(mechanic_text(source), partial=partial)
 
 
-def _visible_facts(src: str) -> dict[str, str]:
+def _visible_facts(src: str, *, partial: bool = False) -> dict[str, str]:
     src = re.sub(r'%[sd]', ' ', src).strip()
     facts = _core_facts(src)
+    # Adjacent styled spans can carry a condition. Check these relations on reassembly.
+    if not partial:
+        facts.update(player_relations(src))
     # Scope rule changes to the proposition, not unrelated later instructions.
     first = re.split(r'[，,。；;！!\n]', src, maxsplit=1)[0]
     revised = r'[?？]|改为|调整为|变更为|替换为|取消|失效|不再|已移除|已废止'
@@ -364,7 +394,28 @@ def _condition_conflict(facts: dict, dst: str, lang: str) -> str:
     return ''
 
 
-def mechanic_issues(src: str, dst: str, lang: str, *, primary_en: str = "") -> list[tuple[str, str]]:
+def mechanic_issues(src: str, dst: str, lang: str, *, primary_en: str = "",
+                    partial: bool = False) -> list[tuple[str, str]]:
+    """Bind JSON strings by path, never by order or concatenated text."""
+    if src.lstrip().startswith(("{", "[")) and dst.lstrip().startswith(("{", "[")):
+        try:
+            left, right = parse_template(src), parse_template(dst)
+        except ValueError:
+            pass  # Structural validation reports malformed templates independently.
+        else:
+            if left.is_json and right.is_json:
+                issues = []
+                for path, parts in left.leaves.items():
+                    if path not in right.leaves:
+                        continue
+                    source = mechanic_text("".join(p.value for p in parts))
+                    target = mechanic_text("".join(p.value for p in right.leaves[path]))
+                    issues.extend(_visible_issues(source, target, lang, primary_en, partial))
+                return issues
+    return _visible_issues(mechanic_text(src), mechanic_text(dst), lang, primary_en, partial)
+
+
+def _visible_issues(src: str, dst: str, lang: str, primary_en: str, partial: bool) -> list[tuple[str, str]]:
     """Visible text only; complex multi-clause conditions still need independent review."""
     lang = {'vn': 'vi', 'id': 'idn'}.get(lang, lang)
     reduction = _DAMAGE_REDUCTION_LABEL.get(lang)
@@ -373,7 +424,7 @@ def mechanic_issues(src: str, dst: str, lang: str, *, primary_en: str = "") -> l
             and re.fullmatch(reduction, dst.strip(), re.I)):
         return [('semantic_damage_stat_changed', 'Base damage taken percentage is not damage reduction')]
     periods = _LIMIT_PERIODS.get(lang)
-    facts = _visible_facts(src) if not primary_en else {}
+    facts = _visible_facts(src, partial=partial) if not primary_en else {}
     period = facts.get('purchase_period')
     if period and periods:
         expected = {'赛季': 0, '日': 1, '天': 1, '周': 2, '星期': 2, '月': 3, '永久': 4}[period]
@@ -383,7 +434,7 @@ def mechanic_issues(src: str, dst: str, lang: str, *, primary_en: str = "") -> l
         bare = re.sub(r'%[ds]', ' ', dst).strip()
         if not found and re.fullmatch(rf'(?:{_BARE_LIMIT[lang]})?[\s:：/／×\d()（）]*', bare, re.I):
             return [('semantic_limit_period_missing', f'Standalone cap lost its qualifier: {period}')]
-    elif facts and (conflict := _condition_conflict(facts, dst, lang)):
+    elif facts and (conflict := _condition_conflict(facts, dst, lang) or contrary_reading(facts, dst, lang)):
         return [('semantic_action_condition_missing', conflict)]
     elif facts and (issue := _reward_issue(facts, dst, lang)):
         return [issue]
@@ -393,14 +444,15 @@ def mechanic_issues(src: str, dst: str, lang: str, *, primary_en: str = "") -> l
     return []
 
 
-def gameplay_issues(source: str, target: str, lang: str) -> list[tuple[str, str]]:
+def gameplay_issues(source: str, target: str, lang: str, *, partial: bool = False) -> list[tuple[str, str]]:
     language = lang.lower().replace('_', '-').split('-')[0]
-    return [i for i in mechanic_issues(visible_text(source), visible_text(target), language) if i[0] in GAMEPLAY_CHECKS]
+    return [i for i in mechanic_issues(source, target, language, partial=partial) if i[0] in GAMEPLAY_CHECKS]
 
 
 def validate_gameplay(row: dict, lang: str, target: str) -> None:
     source = str(row.get('cn') or row.get('source') or '')
-    if source and row.get('source_mode') != 'en' and (issues := gameplay_issues(source, target, lang)):
+    if (source and row.get('source_mode') != 'en'
+            and (issues := gameplay_issues(source, target, lang, partial=is_text_fragment(row)))):
         raise ValueError(f'gameplay facts require correction or review: {issues}')
 
 
@@ -489,12 +541,15 @@ def has_prohibition(source: str) -> bool:
     return bool(re.search(r'无法|不能|^不可|禁止', clause))
 
 
-def semantic_constraint_issues(source: str, target: str, lang: str, *, primary_en: str = "") -> list[tuple[str, str]]:
+def semantic_constraint_issues(source: str, target: str, lang: str, *, primary_en: str = "",
+                               partial: bool = False) -> list[tuple[str, str]]:
     lang = lang.lower().replace('_', '-').split('-')[0]
+    if not target or not target.strip():
+        return []  # Empty targets have their own structural blocker.
+    issues = mechanic_issues(source, target, lang, primary_en=primary_en, partial=partial)
     src, dst = visible_text(source), visible_text(target)
     if not dst.strip():
-        return []  # Empty targets have their own structural blocker.
-    issues = mechanic_issues(src, dst, lang, primary_en=primary_en)
+        return issues
     if '%s' in src and _misordered_gear_count(src, dst, lang):
         issues.append(('semantic_printf_role_swapped', 'Keep unnumbered slots in order: tier, quality, count'))
     # A translated label can repeat the value already carried by a fixed colour span.

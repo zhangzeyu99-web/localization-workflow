@@ -17,7 +17,8 @@ from typing import Iterable, Sequence
 
 from openpyxl import load_workbook
 
-from utils.language_config import normalize_language_code
+from utils.language_config import normalize_language_code, target_header_candidates, workbook_headers
+from utils.source_reference import classify_english_reference, normalize_source_mode
 from utils.name_policy import evaluate_name_translation, find_name_collisions, resolve_name_type
 from utils.punctuation_policy import punctuation_issues
 from utils.readability_checker import check_readability
@@ -339,6 +340,7 @@ def scan_workbook(
     auto_discover_terms: bool = True,
     history: Sequence[str | Path] | None = None,
     punctuation_mode: str | None = None,
+    source_mode: str = 'cn',
 ) -> HarnessResult:
     """Scan a workbook language table.
 
@@ -346,6 +348,9 @@ def scan_workbook(
     simple first-three-column layout: ID, source, target.
     """
     lang = normalize_language_code(lang)
+    source_mode = normalize_source_mode(source_mode)
+    if source_mode != 'cn' and lang == 'en':
+        raise ValueError('An English reference requires a non-English target language')
     fail_set = set(fail_on or (DEFAULT_HARD_ISSUES | GROUP_HARD_ISSUES))
     result = HarnessResult(passed=True)
     workbook_path = Path(path)
@@ -366,7 +371,14 @@ def scan_workbook(
             if src_col is None or tgt_col is None:
                 continue
             types = type_columns(value.value for value in ws[1])
-            max_col = max(c for c in (id_col, src_col, tgt_col, *types) if c is not None) + 1
+            en_col = None
+            if source_mode != 'cn':
+                headers = workbook_headers([cell.value for cell in ws[1]], sheet=ws)
+                columns = [i for i, name in enumerate(headers) if name in target_header_candidates('en')]
+                if len(columns) != 1 or columns[0] in (id_col, src_col, tgt_col):
+                    raise ValueError(f'{ws.title}: expected one distinct English reference column')
+                en_col = columns[0]
+            max_col = max(c for c in (id_col, src_col, tgt_col, en_col, *types) if c is not None) + 1
             numbered_rows: list[dict] = []
             name_rows: list[dict] = []
             for row_index, row in enumerate(
@@ -376,6 +388,14 @@ def scan_workbook(
                 row_id = row[id_col] if id_col is not None else row_index
                 source = row[src_col]
                 target = row[tgt_col]
+                primary_en = ''
+                if source_mode == 'en' and isinstance(target, str) and target.strip():
+                    raw = row[en_col]
+                    primary_en = classify_english_reference(raw).text
+                    if not primary_en or not isinstance(raw, str) or ws.cell(row_index, en_col + 1).data_type in ('f', 'e'):
+                        raise ValueError(f'{ws.title}!{row_index}: expected usable English primary source')
+                    if source is None or source == '':
+                        source = primary_en
                 if not isinstance(source, str) or not isinstance(target, str):
                     continue
 
@@ -391,7 +411,7 @@ def scan_workbook(
                 name_type = resolve_name_type(source, name_type_lookup)
                 text_type = declared_type(row, types)
                 row_issues = check_row(row_id, source, target, lang=lang, punctuation_mode=punctuation_mode,
-                                       text_type=text_type or name_type, term_lookup=strong_term_lookup)
+                                       text_type=text_type or name_type, term_lookup=strong_term_lookup, primary_en=primary_en)
                 row_issues.extend(_check_ui_length(row_id, source, target, lang, text_type))
                 if name_type:
                     row_issues.extend(

@@ -69,7 +69,8 @@ def _long_value(match: re.Match) -> str:
     return "x" * 12 if _TEXT_VALUE.search(match[0]) else "8888"
 
 
-def fit_risk(source: str, target: str, lang: str, role: str, layout: str = "unknown") -> list[str]:
+def fit_risk(source: str, target: str, lang: str, role: str, layout: str = "unknown",
+             *, stress_unknown: bool = False) -> list[str]:
     """Flag relative width, variable pressure, extra lines and wrap resistance.
 
     Use copy_role values. Only explicit fixed layout disambiguates a generic
@@ -91,19 +92,24 @@ def fit_risk(source: str, target: str, lang: str, role: str, layout: str = "unkn
         wide = sum(ud.east_asian_width(c) in "WF" for c in sample if c.isalpha())
         return 1.3 * _width(sample) + (0 if language in {"zh", "ja", "ko"} else 0.4 * wide)
 
-    room = max(floor, max(map(allowance, src))) * (1 if fixed else 1.25)
+    narrow = max(floor, max(map(allowance, src)))
+    room = narrow * (1 if fixed else 1.25)
     risks = []
     if len(dst) > len(src):
         risks.append("ui_break")
     samples = [_VALUE.sub("8", line) for line in dst]
-    if any(_width(line) > room for line in samples):
+    widths = [_width(line) for line in samples]
+    if max(widths) > room:
         risks.append("ui_wide")
-    if any(_VALUE.search(line) and _width(short) <= room < _width(_VALUE.sub(_long_value, line))
-           for line, short in zip(dst, samples)):
+    variable_widths = [_width(_VALUE.sub(_long_value, line))
+                       for line, short in zip(dst, widths) if short <= room and _VALUE.search(line)]
+    if any(size > room for size in variable_widths):
         risks.append("ui_variable")
     # A continuous Thai run is not evidence of a single unbreakable word.
     if language not in {"th", "lo", "km", "my"} and any(
         _width(word) > room for line in samples for word in _WRAP.split(line)
     ):
         risks.append("ui_unbreakable")
+    if stress_unknown and layout == "unknown" and not risks and max(widths + variable_widths) > narrow:
+        risks.append("ui_narrow")  # Only the pessimistic slot failed. Local QA, not a rewrite request.
     return risks

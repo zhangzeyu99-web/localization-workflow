@@ -34,7 +34,7 @@ from utils.large_text_multilingual_runner import load_manifest
 from utils.language_config import SUPPORTED_TRANSLATION_LANGUAGES
 from utils.editorial_focus import action_risk, focus_reasons
 from utils.localization_quality_policy import (
-    is_spoken_turn, purpose_fields, requires_name_semantic_check, requires_narrative_review, source_context, split_purpose,
+    is_spoken_turn, known_label, purpose_fields, requires_name_semantic_check, requires_narrative_review, source_context, split_purpose,
 )
 from utils.localization_tradeoffs import change_kind, copy_role, validate_new_expansion, validate_review_length
 from utils.semantic_constraints import gameplay_facts, mixed_scope_conflicts, validate_gameplay, validate_segment_selection
@@ -105,7 +105,7 @@ def _numbered_turn(row, kind):
 
 def _turn_agrees(context, direction, other):
     supplied = context.get(direction)
-    text = supplied.get("text") if isinstance(supplied, dict) else None
+    text = supplied.get("text") if isinstance(supplied, dict) else supplied
     return not text or text == (other.get("translation_source") or other["cn"])
 
 
@@ -125,7 +125,7 @@ def _attach_dialogue_evidence(rows: list[dict[str, Any]]) -> list[dict[str, Any]
                 continue
             numbered[index] = turn
             scene = turn[0]
-        if not scene or not requires_narrative_review(row) or should_use_template(row):
+        if not known_label(scene) or not requires_narrative_review(row) or should_use_template(row):
             continue
         contexts[index] = context
         if is_spoken_turn(row) and (not legacy or legacy[1] == scene):
@@ -138,6 +138,9 @@ def _attach_dialogue_evidence(rows: list[dict[str, Any]]) -> list[dict[str, Any]
         indices.sort(key=lambda index: (int(rows[index].get("row") or index), index))
         positions = Counter(rows[i].get("row") for i in indices)
         neighbors = {}
+        complete = bool(not legacy and file and sheet and type(rows[indices[0]].get("row")) is int
+                        and not contexts[indices[0]].get("previous_turn")
+                        and not contexts[indices[-1]].get("next_turn"))
         for left, right in zip(indices, indices[1:]):
             a, b = rows[left].get("row"), rows[right].get("row")
             if left in numbered or right in numbered:
@@ -148,10 +151,11 @@ def _attach_dialogue_evidence(rows: list[dict[str, Any]]) -> list[dict[str, Any]
                 if (following != seq + 1 or previous.get("+1") != rows[right].get("cn")
                         or current.get("-1") != rows[left].get("cn")):
                     continue
-            if (file and sheet and left in spoken and right in spoken and type(a) is int and type(b) is int
-                    and b == a + 1 and positions[a] == positions[b] == 1
-                    and _turn_agrees(contexts[left], "next_turn", rows[right])
-                    and _turn_agrees(contexts[right], "previous_turn", rows[left])):
+            linked = (type(a) is int and type(b) is int and b == a + 1 and positions[a] == positions[b] == 1
+                      and _turn_agrees(contexts[left], "next_turn", rows[right])
+                      and _turn_agrees(contexts[right], "previous_turn", rows[left]))
+            complete = complete and linked
+            if file and sheet and left in spoken and right in spoken and linked:
                 neighbors.setdefault(left, {})["after"] = right
                 neighbors.setdefault(right, {})["before"] = left
         for position, index in enumerate(indices):
@@ -173,7 +177,7 @@ def _attach_dialogue_evidence(rows: list[dict[str, Any]]) -> list[dict[str, Any]
                 turns.append(turn)
             result[index]["dialogue_evidence"] = {
                 **({"adjacent": {side: selected.index(i) for side, i in adjacent.items()}} if adjacent else {}),
-                "scene": scene, "complete_scene": not legacy and len(selected) == len(indices),
+                "scene": scene, "complete_scene": complete and len(selected) == len(indices),
                 "speaker": context.get("speaker", "unknown"),
                 "addressee": context.get("addressee", "unknown"),
                 "turns": turns,
@@ -227,7 +231,7 @@ def _target_neighbors(evidence: dict, lang: str) -> dict:
         if not isinstance(text, str) or not text.strip():
             continue
         relation = "unknown"
-        if "unknown" not in (speaker, turn["speaker"]):
+        if known_label(speaker) and known_label(turn.get("speaker")):
             relation = "same" if turn["speaker"] == speaker else "other"
         window[side] = {"text": text, "speaker": relation}
     return window
@@ -767,9 +771,9 @@ def _validate_audit(
             raise ValueError("known semantic regression in accepted audit final")
         if fix.get("source_mode") != "en":
             from utils.quantity_guard import quantity_issues
-            from utils.semantic_constraints import semantic_constraint_issues
+            from utils.semantic_constraints import is_text_fragment, semantic_constraint_issues
             language = str(row["lang"]).lower().replace("_", "-").split("-")[0]
-            defects = semantic_constraint_issues(source, selected, language)
+            defects = semantic_constraint_issues(source, selected, language, partial=is_text_fragment(fix))
             defects.extend(quantity_issues(source, selected, language))
             if defects:
                 raise ValueError(f"decision changes a gameplay condition: {defects}")

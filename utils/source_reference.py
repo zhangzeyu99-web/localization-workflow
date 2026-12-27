@@ -9,7 +9,6 @@ import pandas as pd
 
 from utils.excel_reader import resolve_language_index
 from utils.language_config import normalize_language_code
-from utils.quantity_guard import visible_text
 from utils.semantic_constraints import mechanic_issues
 
 
@@ -70,7 +69,7 @@ def classify_english_reference(value: Any, *, primary_cn: str = "") -> EnglishRe
     # Only standalone, explicit contradictions invalidate an auxiliary reference.
     # Never suppress a requested English primary source or rewrite the workbook.
     if primary_cn:
-        conflicts = mechanic_issues(visible_text(primary_cn), visible_text(text), "en")
+        conflicts = mechanic_issues(primary_cn, text, "en")
         if conflicts:
             return EnglishReferenceValue(text="", status="conflict:" + conflicts[0][0])
     return EnglishReferenceValue(text=text, status="usable")

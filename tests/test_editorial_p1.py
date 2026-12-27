@@ -52,6 +52,57 @@ def test_blind_read_keeps_only_adjacent_spoken_targets_and_does_not_assume_speak
     assert not any(_target_neighbors(r["dialogue_evidence"], "EN") for r in dup)
 
 
+def test_unknown_scene_cannot_invent_adjacency_or_share_review_keys():
+    from utils.large_text_multilingual_executor import _request_row, _request_signature
+    from utils.large_text_multilingual_proofread import _review_signature, _review_row, _review_item_key
+    from utils.localization_context import add_scene_context
+
+    for scene in ("未知", "unknown scene", "N/A", "待定", ""):
+        rows = [dict(source_file="dialogue.xlsx", sheet=sheet, row=i, id=i, cn=cn, translation_source=cn,
+                     context=dict(type="dialogue", scene=scene), translations={"EN": target})
+                for sheet, first in [("A", "He's here."), ("B", "She's here.")]
+                for i, (cn, target) in enumerate([("到了。", first), ("真的？", "Really?")], 2)]
+        add_scene_context(rows)
+        for row in rows:
+            assert not {"previous_turn", "next_turn"} & row["context"].keys()
+        for row in (rows[1], rows[3]):
+            row["context"]["previous_turn"] = {"text": "到了。"}  # Legacy pack.
+            assert "previous_turn" not in _request_row(row, "key")["context"]
+        linked = _attach_dialogue_evidence(rows)
+        assert all(not item.get("dialogue_evidence") for item in linked)
+        pair = (linked[1], linked[3])
+        assert len({_request_signature(row) for row in pair}) == 2
+        assert len({_review_signature(row, ["EN"]) for row in pair}) == 2
+        assert len({_review_item_key(_review_row(row, "key", ["EN"]), "EN") for row in pair}) == 2
+        assert _request_signature(pair[0]) == _request_signature(rows[1])
+
+
+def test_dialogue_relationship_and_scene_completeness_require_evidence():
+    def line(number, speaker, **context):
+        return dict(key=str(number), row=number, sheet="lines", source_file="story.xlsx",
+                    context={"type": "dialogue", "scene": "setup", "speaker": speaker, **context},
+                    cn="等一下", translations={"EN": "Wait...", "FR": "Attends…"})
+
+    for speaker in ("?", "？？？", "未知", "Unknown", "  ", None, "未标注"):
+        for other in (speaker, "A"):
+            first, _ = _attach_dialogue_evidence([line(1, speaker), line(2, other)])
+            assert _target_neighbors(first["dialogue_evidence"], "EN") == {
+                "after": {"text": "Wait...", "speaker": "unknown"}}
+    left, middle, right = _attach_dialogue_evidence([line(1, "A"), line(2, "A"), line(3, "B")])
+    assert left["dialogue_evidence"]["complete_scene"]
+    known = _target_neighbors(middle["dialogue_evidence"], "FR")
+    assert known["before"]["speaker"] == "same" and known["after"]["speaker"] == "other"
+    for pair in ([line(1, "A"), line(3, "B")], [line(1, "A", next_turn="再见"), line(2, "B")]):
+        for row in _attach_dialogue_evidence(pair):
+            assert not row["dialogue_evidence"]["complete_scene"]
+            assert not _target_neighbors(row["dialogue_evidence"], "EN")
+    head, _ = _attach_dialogue_evidence([line(2, "A", previous_turn={"text": "等等"}), line(3, "B")])
+    assert not head["dialogue_evidence"]["complete_scene"]
+    assert "after" in _target_neighbors(head["dialogue_evidence"], "EN")
+    assert all(not item.get("dialogue_evidence") for item in _attach_dialogue_evidence(
+        [line(1, "A", scene="未知"), line(2, "A", scene="未知")]))
+
+
 class ExchangeReplay(OpenAICompatibleClient):
     def __init__(self, root):
         self.calls = []

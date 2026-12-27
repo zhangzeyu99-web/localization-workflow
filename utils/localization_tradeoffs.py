@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import re
 
-from utils.editorial_signals import compare_copy, comparison_guide, player_checks
-from utils.localization_quality_policy import purpose_fields, requires_narrative_review, split_purpose
+from utils.editorial_signals import compare_copy, comparison_guide, gameplay_questions, player_checks, spoken_check
+from utils.localization_quality_policy import is_spoken_turn, purpose_fields, requires_narrative_review, split_purpose
 from utils.readability_checker import TEXT_TYPE_HEADERS
 from utils.semantic_constraints import gameplay_facts, is_ability_request
+from utils.semantic_constraints import is_text_fragment as _fragment
 from utils.ui_detector import is_ui_text
 from utils.ui_length_checker import assess_ui_length, is_short_text_candidate, visible_text_length
 
@@ -14,7 +15,7 @@ from utils.ui_length_checker import assess_ui_length, is_short_text_candidate, v
 _UI_TITLES = {"界面标题", "短标题", "ui标题", "ui 标题", "ui title", "ui_title", "compact title"}
 _ROLES = {
     "badge": ("badge", "corner badge", "icon badge", "角标", "角标文字", "图标角标", "徽标"),
-    "control": ("button", "tab", "ui_short", "label", "ui label", "status label", "按钮", "页签", "标签", "短提示"),
+    "control": ("button", "tab", "ui_short", "label", "ui label", "status label", "按钮", "页签", "标签", "状态标签", "短提示"),
     "counter": ("counter", "limit counter", "计数器", "限购计数", "计数标签"),
     "name": ("name", "noun", "名词", "item name", "card name", "card set name", "item_name", "ui_skill_name",
              "ui_location_name", "ui_building_name", "道具名", "卡名", "卡牌名", "卡组名", "棋子名", "技能名"),
@@ -120,12 +121,6 @@ def is_compact_copy(row: dict) -> bool:
     )
 
 
-def _fragment(row: dict) -> bool:
-    context = row.get("context")
-    return bool(":segment:" in str(row.get("review_key", "")) or row.get("segment_source_context") or (
-        isinstance(context, dict) and ("segment_context" in context or "segment_source_context" in context)))
-
-
 def possible_short_ui(row: dict) -> bool:
     """Missing layout evidence permits a comparison, never a forced button budget."""
     if row.get("source_mode") == "en" or _fragment(row) or copy_role(row) != "general":
@@ -145,6 +140,9 @@ def needs_expansion_review(row: dict, before: str, after: str) -> bool:
 
 
 def comparison_fields(row: dict, role: str, stage: str, target_langs=(), *, include_layout_watch=False) -> dict:
+    if role == "story" and is_spoken_turn(row) and not _fragment(row) and row.get("source_mode") != "en":
+        cue = spoken_check(str(row.get("cn") or row.get("source") or ""))
+        return {"editorial_check": cue} if cue else {}
     if role in {"story", "art", "profile"}:
         return {}
     if _fragment(row):
@@ -162,6 +160,7 @@ def comparison_fields(row: dict, role: str, stage: str, target_langs=(), *, incl
     if not source:
         return {}
     questions = [] if primary_en else player_checks(source, role)
+    gameplay = gameplay_questions(questions)
     result = {"player_checks": questions} if questions else {}
     context, _ = purpose_fields(row)
     layouts = (context.get("ui_layouts") or {}).get("translations", {})
@@ -183,7 +182,7 @@ def comparison_fields(row: dict, role: str, stage: str, target_langs=(), *, incl
             if not text or (key == "candidate" and text == draft):
                 continue
             flags = compare_copy(source, text, lang, role, layout, compact=compact, likely_ui=likely,
-                                 gameplay=bool(questions), include_layout_watch=include_layout_watch)
+                                 gameplay=gameplay, include_layout_watch=include_layout_watch)
             if flags:
                 result.setdefault("fit_checks", {}).setdefault(lang, {})[key] = flags
     return result
@@ -192,7 +191,7 @@ def comparison_fields(row: dict, role: str, stage: str, target_langs=(), *, incl
 def transport_row(row: dict, stage: str = "", target_langs=()) -> dict:
     role = copy_role(row)
     context, value = purpose_fields(row)
-    facts = {} if row.get("source_mode") == "en" else gameplay_facts(row.get("cn") or "")
+    facts = {} if row.get("source_mode") == "en" else gameplay_facts(row.get("cn") or "", partial=_fragment(row))
     check = ""
     if stage != "translate":
         drafts = (row.get("translations") or {}).values() if stage == "review" else (
@@ -208,7 +207,7 @@ def transport_row(row: dict, stage: str = "", target_langs=()) -> dict:
         return row
     result = dict(row, copy_role=role, **comparisons)
     if check:
-        result["editorial_check"] = check
+        result["editorial_check"] = " ".join(filter(None, (comparisons.get("editorial_check"), check)))
     if facts:
         result["gameplay_facts"] = facts
     head, detail = split_purpose(value)
@@ -346,8 +345,10 @@ def validate_new_expansion(row: dict, response: dict, phase: str) -> None:
         return
     reason = str(response.get("reason") or "").strip()
     detail = re.sub(r"^(?:meaning|grammar|term|format)[:：]\s*", "", reason, flags=re.I)
-    if (response.get("decision") != "ACCEPT" and (is_compact_copy(row) or possible_short_ui(row))
-            and re.fullmatch(r"(?:(?:ui_(?:wide|unbreakable|variable|break)|fit_checks)[,;.!，。:\s]*)+", detail, re.I)):
+    if ((response.get("decision") != "ACCEPT" or change_kind(before, after) == "expanded")
+            and (is_compact_copy(row) or possible_short_ui(row))
+            and re.fullmatch(r"(?:(?:ui_(?:wide|narrow|unbreakable|variable|break)|compare_(?:direct|repetition)|fit_checks)"
+                             r"(?::[a-z]{2,3}(?:[-_][a-z]{2,4})?\b)?[,;.!，。:：\s]*)+", detail, re.I)):
         raise ValueError("An estimated layout signal alone is not a concrete reason to rewrite a short draft.")
     if not is_compact_copy(row):
         if needs_expansion_review(row, before, after) and _STYLE_ONLY.fullmatch(detail):

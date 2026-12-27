@@ -25,7 +25,7 @@ def action_risk(cn: str) -> bool:
     return bool(_ACTION_RISK.search(cn) or has_prohibition(cn))
 
 
-def focus_reasons(row: dict) -> list[str]:
+def focus_reasons(row: dict, *, include_narrow: bool = False) -> list[str]:
     """Use the same source risks in basic triage, sampled review and tiered KEEP audit."""
     ctx, purpose = purpose_fields(row)
     role = copy_role(row)
@@ -84,7 +84,8 @@ def focus_reasons(row: dict) -> list[str]:
                 reasons.append(f"check_redundancy:{lang}")
     for lang, flags in checks.get("fit_checks", {}).items():
         reasons.extend(f"{flag}:{lang}" for flag in flags.get("draft", [])
-                       if flag != "ui_wide" or f"length:{lang}" not in reasons)
+                       if (flag != "ui_wide" or f"length:{lang}" not in reasons)
+                       and (include_narrow or flag != "ui_narrow"))
     return reasons
 
 
@@ -166,7 +167,7 @@ def focus_plan(rows: list[dict]) -> dict:
     variants = _actor_variants(rows)
     for index, row in enumerate(rows):
         item = {key: row[key] for key in ("source_file", "sheet", "row", "id", "key") if key in row}
-        item["reasons"] = focus_reasons(row) + variants.get(index, [])
+        item["reasons"] = focus_reasons(row, include_narrow=True) + variants.get(index, [])
         reasons.update(item["reasons"])
         (flagged if item["reasons"] else ordinary).append(item)
     sample = ordinary[::10]

@@ -98,6 +98,7 @@ python scripts\run_quality_harness.py --workbook "C:\path\to\final.xlsx" `
   --history "C:\path\to\approved-history.xlsx"
 ```
 
+- 普通成品复扫按实际任务选择 `--source-mode cn`（默认）、`cn+en` 或 `en`。后两者只适用于非英语目标，须有唯一英文参考列；仅明确全批英文主源时用 `en`，逐行核对有效英文，避免仅据中文参考触发相反的玩法关系。技术格式仍核对源列。混合主源分批核验，V2 用绑定位置、ID、中英原文的 `readback-gate --scope-cache`，不要以切换主源消除告警。
 - `--history` 可重复，只打开显式指定的历史表，保留命中当前译文的源文及位置证据。不翻译历史表、不调用模型、不写 workbook；不传参数时不扫描历史表。
 - `source_drift_tm_conflict`：长度至少 12 字符的当前译文，在历史表对应不同中文时提示复核。它只能找“异源同译”，不是确认改名的证明；长度较短、改过字词或不在指定历史表中的旧译不在此检测范围内。标点变化、自然同译等仍可能产生合理候选，需逐项裁决。
 - 同文件同 sheet、短中文 UI、至少两个不同编号的罗马系列或只改变一个等级数字的同条件任务，比较目标词根/格式。混用 `Lv. 9+` 和 `level 11 or above` 报 `ui_series_inconsistency`；编号缺失或错误报 `series_number_mismatch`。以上/以下条件、不同 sheet、重复同号行不强行分组；不跨句型猜同义系列，不自动选多数译文。

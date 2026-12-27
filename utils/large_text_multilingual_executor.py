@@ -918,6 +918,7 @@ def _template_request_row(
         "request_key": request_key,
         "cn": slot.source,
         "translation_source": slot.source,
+        "template_segment": True,
         "source_mode": "cn",
         "reference_en": "",
         "reference_en_status": "not_requested",

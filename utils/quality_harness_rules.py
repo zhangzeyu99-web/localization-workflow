@@ -127,7 +127,7 @@ class HarnessResult:
 
 
 def check_row(row_id, source: str, translation: str, lang: str = 'en', punctuation_mode: str | None = None,
-              *, text_type: str = '', term_lookup: dict | None = None) -> list[CheckResult]:
+              *, text_type: str = '', term_lookup: dict | None = None, primary_en: str = '') -> list[CheckResult]:
     """Run all row-level hard gates used by the harness."""
     results: list[CheckResult] = []
     source = str(source or '')
@@ -135,11 +135,15 @@ def check_row(row_id, source: str, translation: str, lang: str = 'en', punctuati
 
     results.extend(check_variables(row_id, source, translation))
     from utils.large_text_multilingual_gate import pair_integrity_issues, protected_tokens
-    for issue_type, detail in pair_integrity_issues({'cn': source, 'text_type': text_type}, lang, translation, punctuation_mode):
+    pair = {'cn': source, 'text_type': text_type}
+    if primary_en:
+        pair.update(source_mode='en', translation_source=primary_en)
+    for issue_type, detail in pair_integrity_issues(pair, lang, translation, punctuation_mode):
         if issue_type in {'translation_not_text', 'invalid_xml_character', 'excel_text_too_long', 'excel_escape_literal', 'markup_binding_mismatch',
                           'translation_error_value', 'known_semantic_regression', 'number_missing', 'newline_mismatch', *JSON_HARD_ISSUES} and not any(r.check_type == issue_type for r in results):
             results.append(CheckResult(row_id, issue_type, 'error', detail, source, translation))
-    for issue_type, detail in quantity_issues(source, translation, lang) + semantic_constraint_issues(source, translation, lang):
+    meaning = semantic_constraint_issues(source, translation, lang, primary_en=primary_en)
+    for issue_type, detail in quantity_issues(source, translation, lang) + meaning:
         results.append(CheckResult(row_id, issue_type, 'error', detail, source, translation))
     prose_translation = translation
     for token in protected_tokens({'cn': source}):
