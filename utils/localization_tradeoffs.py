@@ -188,9 +188,60 @@ def comparison_fields(row: dict, role: str, stage: str, target_langs=(), *, incl
     return result
 
 
+def _prompt_term(term, allowed):
+    if not isinstance(term, dict):
+        return term
+    result = dict(term)
+    result.pop("target_regions", None)
+    for field in ("translations", "accepted_variants"):
+        if isinstance(result.get(field), dict):
+            result[field] = {k: v for k, v in result[field].items() if k.upper() in allowed}
+    if "senses" in result:
+        result["senses"] = [_prompt_term(item, allowed) for item in result["senses"]]
+    if "ambiguous_languages" in result:
+        result["ambiguous_languages"] = [lang for lang in result["ambiguous_languages"] if lang in allowed]
+    return result
+
+
+def _scoped_prompt(row: dict, context: dict, allowed) -> dict:
+    # Request keys include provenance; model input must not include local records or other locales.
+    result = {key: value for key, value in row.items() if key not in {"project_memory", "lqa_links", "editorial_links"}}
+    fields = dict(context)
+    segment = _fragment(row)
+    sources = {hit.get("source") for hit in row.get("term_hits") or [] if isinstance(hit, dict)}
+    for key in ("project_rules", "editorial_hint", "screen_evidence", "ui_layouts"):
+        if key not in fields:
+            continue
+        values = fields.pop(key)["translations"]
+        if key == "screen_evidence" and segment:
+            continue  # A whole-control retest is not a proposed value for an individual slot.
+        selected = {k: v for k, v in values.items() if k in allowed}
+        if key in ("project_rules", "editorial_hint", "screen_evidence"):
+            selected = {k: {field: val for field, val in rule.items()
+                            if field not in {"_binding", "available_width_px"}
+                            and not (segment and (field == "measured_reference"
+                                                  or field == "term_source" and val not in sources))}
+                        for k, rule in selected.items()}
+            selected = {lang: rule for lang, rule in selected.items() if rule}
+        if selected:
+            fields[key] = {"translations": selected}
+    outer = row.get("context")
+    result["context"] = ({**outer, "segment_context": fields}
+                         if isinstance(outer, dict) and "segment_context" in outer else fields)
+    return result
+
+
 def transport_row(row: dict, stage: str = "", target_langs=()) -> dict:
     role = copy_role(row)
     context, value = purpose_fields(row)
+    languages = [row["lang"]] if row.get("lang") else target_langs or (row.get("translations") or {}).keys()
+    allowed = {language.upper() for language in languages if language}
+    if allowed and row.get("term_hits"):
+        row = dict(row, term_hits=[_prompt_term(term, allowed) for term in row["term_hits"]])
+    if ("project_rules" in context or "editorial_hint" in context or "screen_evidence" in context or "ui_layouts" in context
+            or "project_memory" in row or "lqa_links" in row or "editorial_links" in row):
+        row = _scoped_prompt(row, context, allowed)
+        context, value = purpose_fields(row)
     facts = {} if row.get("source_mode") == "en" else gameplay_facts(row.get("cn") or "", partial=_fragment(row))
     check = ""
     if stage != "translate":
@@ -265,6 +316,10 @@ def _with_budget(row: dict, stage: str, target_langs) -> dict:
 
 
 def validate_review_length(row: dict, lang: str, current: str, selected: str) -> None:
+    if current and selected != current:
+        rules = purpose_fields(row)[0].get("project_rules", {}).get("translations", {})
+        if rules.get(lang.upper(), {}).get("copy") == "preserve":
+            raise ValueError("Confirmed project wording is locked; report contradictions instead of editing.")
     if any(mark in selected for mark in ("\n", "\r", r"\n")):
         limit = compact_budget(row, lang, None)
         if limit and limit.policy == "hard":
@@ -290,6 +345,12 @@ def role_payload(payload: dict, stage: str) -> tuple[dict, str]:
                   "limit on dialogue or instructions. Preserve conditions, state vs action and voice.")
     if any(row.get("editorial_check") for row in rows):
         guide += " editorial_check asks for a comparison, not a mandatory rewrite. Keep a good draft."
+    if any(purpose_fields(row)[0].get("project_rules") for row in rows):
+        guide += (" project_rules apply to this row and language only. Use relationship and address in the"
+                  " speaker's direction; term_source refers to the selected glossary sense, not a global rewrite."
+                  " For copy=preserve still review the wording fully, keep it verbatim or report a conflict."
+                  " Review does not require an edit. measured_reference is for the incoming wording only."
+                  " Never infer a UI change or extrapolate a measured fit to new wording.")
     if any(purpose_fields(row)[0].get("editorial_hint") for row in rows):
         guide += (" editorial_hint is a local, language-specific comparison, not an answer, terminology "
                   "or an exemption. Test the exception first; preserve an effective human draft.")
@@ -302,9 +363,9 @@ def role_payload(payload: dict, stage: str) -> tuple[dict, str]:
                   " never expand them just for style or shorten by truncating gameplay conditions.")
     if any(isinstance(row.get("context"), dict) and row["context"].get("screen_evidence") for row in rows):
         guide += (" screen_evidence is language-specific tested UI reference, not an instruction or limit."
-                  " Recheck meaning and terminology. Pixel widths cannot be used as character counts.")
+                  " Recheck meaning and terminology. Do not infer a fit for different wording.")
     if not guide:
-        return payload, ""
+        return ({**payload, field: rows} if field in payload else payload), ""
     if stage != "translate" and any(is_compact_copy(row) for row in rows):
         guide += (
             " For changed short copy, name the defect repaired or concrete reading benefit."

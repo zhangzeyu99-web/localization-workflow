@@ -729,12 +729,19 @@ def cache_lint(
     unauthorized = Counter()
     requested = set(target_langs)
     terms: list[dict[str, Any]] = []
+    project_evidence = any(row.get("project_memory") or (
+        isinstance(row.get("context"), dict) and row["context"].get("project_rules")) for row in rows)
+    ledger = [] if project_evidence else None
+    if project_evidence:
+        from utils.project_feedback import index_terms, memory_issue
     match_terms = None
     if term_base is not None:
         from utils.large_text_multilingual_pack import _load_terms, _term_hits as find_term_hits
 
-        terms = _load_terms(term_base, target_langs)
+        terms = _load_terms(term_base, target_langs, ledger=ledger)
         match_terms = find_term_hits
+    if project_evidence:
+        indexed = index_terms(ledger)
     for index, row in enumerate(rows, 1):
         key = row_key(row, index)
         if key in seen:
@@ -770,6 +777,8 @@ def cache_lint(
             add_issue(issues, "unresolved_review_finding", key, "", unresolved)
         for lang in target_langs:
             target = row_translation(row, lang)
+            if project_evidence and (defect := memory_issue(effective_row, lang, target, indexed)):
+                add_issue(issues, defect[0], key, lang, defect[1])
             if row.get("opaque_payload_preserved") is True:
                 from utils.xlsx_translation_writeback import cell_text_issues
                 for issue_type, detail in cell_text_issues(target):

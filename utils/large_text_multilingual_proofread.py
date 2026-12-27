@@ -244,12 +244,12 @@ def _language_context(value: Any, lang: str, *, english_reference: bool = False)
         if isinstance(node, dict):
             result = {}
             for field, item in node.items():
-                if field in ('editorial_hint', 'screen_evidence', 'ui_layouts') and (
+                if field in ('editorial_hint', 'screen_evidence', 'ui_layouts', 'project_rules') and (
                         not isinstance(item, dict) or lang not in item.get('translations', {})):
                     continue
-                if (field == 'translations' and isinstance(item, dict)
+                if (field in ('translations', 'accepted_variants') and isinstance(item, dict)
                         and all(str(key).lower() in SUPPORTED_TRANSLATION_LANGUAGES for key in item)):
-                    wanted = {lang, 'EN'} if english_reference else {lang}
+                    wanted = {lang, 'EN'} if english_reference and field == 'translations' else {lang}
                     result[field] = {key: text for key, text in item.items() if str(key).upper() in wanted}
                 else:
                     result[field] = project(item)
@@ -963,7 +963,7 @@ def _requires_independent_audit(
         return True, "glossary_exact"
     if str(fix.get("source_mode") or "cn") != "cn":
         return True, "multi_source"
-    if fix.get("risk_flags") or any(purpose_fields(fix)[0].get(k) for k in ("editorial_hint", "screen_evidence")):
+    if fix.get("risk_flags") or any(purpose_fields(fix)[0].get(k) for k in ("editorial_hint", "screen_evidence", "project_rules")):
         return True, "risk_flags"
     if fix.get("term_hits"):
         return True, "term_hits"

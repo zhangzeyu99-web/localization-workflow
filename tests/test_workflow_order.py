@@ -256,6 +256,69 @@ def verify_fixture(result):
         assert verify_excel_delivery(result.manifest)["readback_verified"]
 
 
+@pytest.mark.parametrize("wrong", ["project", "build", None])
+def test_order_carries_project_retest_and_rejects_lost_feedback(project, wrong):
+    from test_project_feedback import workbook
+
+    order, task, _ = plan_job(project, endpoint="review_first")
+    source = workbook(project / "source.xlsx", [
+        ["ID", "CN", "EN", "用途", "界面"], ["intro", "欢迎", None, "提示", "Home"],
+        ["entry", "入口", None, "按钮", "Home"]])
+    evidence = project / "lqa.json"
+    scope = ("other" if wrong == "project" else project.name) + ("@v6@en" if wrong == "build" else "@v7@en")
+    atomic_json(evidence, dict(
+        schema="lqa-context-v1", scope=scope, workbook=source.name, lang="EN", review_revision="1",
+        writeback_approved=False, observations=[dict(sheet="Game", key="entry", cn="入口", screen="Home",
+            issue_id="01", original="Enter", role="control", kind="layout", retest="pending")],
+        project_memory=[dict(sheet="Game", key="entry", row=3, cn="入口", screen="Home", target="",
+            role="control", text_type="按钮", copy="review", layout="fixed", source_mode="cn", confirmed=True)]))
+    client = RecordingClient()
+    args = dict(task_dir=task, inputs=[source], history_dirs=[], target_langs=["EN"], relay_config=None,
+                term_base=None, translation_client=client, reviewer=client, auditor=client, order=order,
+                actor=ACTOR, order_revision=1, lqa_scope=scope, lqa_evidence=evidence)
+    if wrong:
+        with pytest.raises(ValueError, match="scope"):
+            run_pipeline(**args)
+        assert not any(client.contexts.values())
+        return
+    result = run_pipeline(**args)
+    for stage in ("translate", "review", "audit"):
+        assert sum("project_rules" in str(x) for x in client.contexts[stage]) == 1
+    check = status(order)["runs"][0]["project_feedback"]
+    assert check["retest_cells"] == 1 and check["writeback_approved"] is False
+    verify_fixture(result)
+    pub = task / "publication.json"
+    atomic_json(pub, dict(key="case-1", source_revision="v7", hard_blockers=0, pending=[],
+                          files=[orders._file_version(result.delivery_dir / source.name)],
+                          qa=str(result.delivery_dir / "QA摘要.xlsx"), status="accepted_local",
+                          project_gates_verified=True, readback_verified=True,
+                          target_cells=2, reviewed=2, independent=2))
+    candidate = orders._read(pub)
+    from openpyxl import load_workbook
+    other = result.delivery_dir / "other.xlsx"
+    book = load_workbook(candidate["qa"])
+    for label, value in book.active.iter_rows(max_col=2):
+        if label.value == "Game retest still needed (cells)":
+            value.value = 0
+    book.save(other)
+    book.close()
+    atomic_json(pub, {**candidate, "qa": str(other)})
+    with pytest.raises(ValueError, match="feedback.*QA"):
+        orders.update(order, "local", ACTOR, 3, receipt=pub)
+    atomic_json(pub, candidate)
+    orders.update(order, "local", ACTOR, 3, receipt=pub)
+    assert status(order)["phase"] == "awaiting_user_review"
+    policy = project / "localization_ui.json"
+    atomic_json(policy, dict(project=project.name, default="flexible"))
+    assert status(order)["phase"] == "stale_evidence"
+    with pytest.raises(ValueError, match="local receipt changed"):
+        orders.update(order, "offer", ACTOR, 4, to="intake", note="check candidate")
+    policy.unlink()
+    assert status(order)["phase"] == "awaiting_user_review"
+    atomic_json(Path(check["report"]), {})
+    assert status(order)["phase"] == "stale_evidence"
+
+
 @pytest.mark.parametrize("drift", [None, "run_config.json", "native_excel_acceptance.json"])
 def test_evidence_not_claims_and_versioned_delivery(project, drift):
     order, task, _ = plan_job(project, endpoint="forward")

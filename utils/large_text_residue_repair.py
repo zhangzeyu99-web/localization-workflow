@@ -132,6 +132,8 @@ def repair_cache_residue(
     for row in rows:
         translations = dict(row.get("translations") or {})
         for lang in target_langs:
+            if row.get("project_memory", {}).get(lang, {}).get("copy") == "preserve":
+                continue  # A confirmed lock still goes through QA and both reads.
             before = str(translations.get(lang) or "")
             after, reasons = repair_text(before, row, lang)
             if after == before:

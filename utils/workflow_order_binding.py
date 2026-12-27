@@ -61,6 +61,10 @@ def pack_versions(path, manifest, config):
             ("items_jsonl", "items.jsonl"), ("source_rows_jsonl", "source_rows.jsonl"),
             ("prepare_stats", "prepare_stats.json"))):
         raise ValueError("redirected pack contents")
+    return prepared_versions(root)
+
+
+def prepared_versions(root):
     return [_file_version(root / name) for name in (
         "items.jsonl", "source_rows.jsonl", "prepare_stats.json", "seed_memory.json")]
 

@@ -97,6 +97,11 @@ def _is_strict_term_category(value: object) -> bool:
     return category in {item.casefold() for item in STRICT_TERM_CATEGORIES}
 
 
+def _regions(headers, columns):
+    return {lang: headers[index] for lang, index in columns.items()
+            if re.fullmatch(r"[a-z]{2,3}-[a-z]{2}", headers[index])}
+
+
 def _combine_term_rows(source: str, records: list[dict], *, resolved: bool = False) -> dict:
     """Combine complementary translations only within an unambiguous sense."""
     scopes = {(r["category"], r.get("usage", ""), r.get("concept_id"), r.get("locale"), r.get("screen"))
@@ -113,6 +118,11 @@ def _combine_term_rows(source: str, records: list[dict], *, resolved: bool = Fal
         return {"source": source, "translations": translations, "senses": records,
                 "ambiguous_languages": ambiguous, "required": bool(translations), "enforcement": "shared"}
     combined = {k: v for k, v in records[0].items() if k not in {"sheet", "row", "id", "usage"}}
+    if resolved and records[0].get("usage"):
+        combined["usage"] = records[0]["usage"]
+    regions = {k: v for r in records for k, v in r.get("target_regions", {}).items()}
+    if regions:
+        combined["target_regions"] = regions
     combined["reference_en"] = next((r["reference_en"] for r in records if r["reference_en"]), "")
     for name in ("required", "strict"):
         combined[name] = any(r[name] for r in records)
@@ -166,6 +176,7 @@ def _load_terms(path: Path | None, target_langs: list[str], *, ledger: list | No
             language_columns = _language_columns(headers, target_langs, allow_partial=True)
             if not language_columns:
                 continue
+            regions = _regions(headers, language_columns)
             variant_columns = {lang: _find_header(headers, variant_header_candidates(lang))
                                for lang in language_columns}
             for row_number, values in enumerate(iterator, 2):
@@ -205,6 +216,8 @@ def _load_terms(path: Path | None, target_langs: list[str], *, ledger: list | No
                                 if lang in translations and column is not None and column < len(values) and values[column]}
                     if variants:
                         record['accepted_variants'] = variants
+                    if regions:
+                        record["target_regions"] = {k: v for k, v in regions.items() if k in translations}
                     attributes = {key: str(values[col]).strip() for key, col in metadata.items()
                                   if col is not None and col < len(values) and values[col] not in (None, "")}
                     if ledger is not None:
@@ -347,8 +360,12 @@ def _is_retranslate_marked(status_values: list[object], text_type: str) -> bool:
 
 def term_impact(manifest: dict, updated: Path) -> dict:
     """Re-resolve each original hit with its own sense. No cache or workbook writes."""
+    from utils.project_feedback import index_terms, resolve_term
+
     languages = manifest["inputs"]["target_languages"]
-    terms = _load_terms(updated, languages)
+    ledger = []
+    terms = _load_terms(updated, languages, ledger=ledger)
+    indexed = index_terms(ledger)
     changed = []
 
     def selected(hits, language):
@@ -357,6 +374,8 @@ def term_impact(manifest: dict, updated: Path) -> dict:
             "ambiguous": language in hit.get("ambiguous_languages", []),
             "variants": sorted(hit.get("accepted_variants", {}).get(language, [])),
             "category": hit.get("category"), "concept_id": hit.get("concept_id"),
+            "usage": hit.get("usage"), "screen": hit.get("screen"), "locale": hit.get("locale"),
+            "target_region": hit.get("target_regions", {}).get(language),
             "required": hit.get("required"), "strict": hit.get("strict"),
         } for hit in hits if hit.get("translations", {}).get(language)
                 or language in hit.get("ambiguous_languages", [])]
@@ -371,9 +390,14 @@ def term_impact(manifest: dict, updated: Path) -> dict:
             for language in languages:
                 before = selected(row.get("term_hits", []), language)
                 after = selected(hits, language)
-                if before != after:
+                memory = row.get("project_memory", {}).get(language, {})
+                stale = "term" in memory and not resolve_term(
+                    memory["term"], hits, indexed, language, memory["scope"].split("@")[2], memory.get("screen"))
+                if before != after or stale:
                     changed.append({k: row.get(k) for k in ("key", "source_file", "sheet", "id", "row", "cn")})
                     changed[-1].update(lang=language, before=before, after=after)
+                    if stale:
+                        changed[-1]["reason"] = "project_term_evidence_changed"
     return {"schema": "term-impact-v1", "manifest": manifest["manifest_path"],
             "proposed_glossary": str(updated.resolve()), "review_required_cells": len(changed),
             "changes": changed, "writeback_approved": False}
@@ -415,9 +439,16 @@ def prepare_pack(
     english_empty = 0
     english_chinese = 0
     english_conflicts = 0
+    projects = {}
 
     for input_path in inputs:
         ui_policy = load_ui_policy(input_path)
+        if lqa_evidence:
+            root = next((p.parent for p in input_path.resolve().parents if p.name == "_work"), None)
+            if root:
+                projects[input_path.name] = root.name
+            elif ui_policy:
+                projects[input_path.name] = ui_policy["project"]
         workbook = load_workbook(input_path, read_only=True, data_only=False)
         try:
             for sheet in workbook.worksheets:
@@ -432,6 +463,7 @@ def prepare_pack(
                 binding_columns = {}
                 if lqa_evidence:
                     for field, aliases in (("screen", {"界面", "界面位置", "screen", "screen_id"}),
+                                           ("control", {"控件", "控件id", "control", "control_id"}),
                                            ("locale", {"地区语言", "locale"})):
                         hits = [i for i, header in enumerate(headers) if header in aliases]
                         if hits:
@@ -455,6 +487,7 @@ def prepare_pack(
                     target_langs,
                     excluded_columns={id_col} if id_col is not None else set(),
                 )
+                regions = _regions(headers, language_columns) if lqa_evidence else {}
                 context = "ui" if "ui" in f"{input_path.stem} {sheet.title}".lower() else "language"
                 for row_index, values in enumerate(iterator, 2):
                     source = values[source_col] if source_col < len(values) else None
@@ -553,8 +586,10 @@ def prepare_pack(
                             row["_missing_business_id"] = True
                         for field, index in binding_columns.items():
                             val = "" if index is None or index >= len(values) else str(values[index] or "").strip()
-                            if index is None or val:
+                            if index is None or val or field == "control":
                                 row["_binding_" + field] = "" if val.startswith("=") else val
+                        if regions:
+                            row["_binding_regions"] = regions
                     rows.append(row)
         finally:
             workbook.close()
@@ -565,10 +600,11 @@ def prepare_pack(
         raise ValueError("Ambiguous workbook names for editorial cases or dialogue context")
 
     add_scene_context(rows)
-    feedback = apply_feedback(rows, lqa_evidence, lqa_scope, target_langs)
+    feedback = apply_feedback(rows, lqa_evidence, lqa_scope, target_langs, ledger=ledger, projects=projects)
     if lqa_evidence:
         for row in rows:
-            for field in ("_binding_screen", "_binding_locale", "_missing_business_id"):
+            for field in ("_binding_screen", "_binding_control", "_binding_locale",
+                          "_binding_regions", "_missing_business_id"):
                 row.pop(field, None)
 
     work_dir.mkdir(parents=True, exist_ok=True)

@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from utils.large_text_multilingual_runner import MANIFEST_NAME, _file_version, standard_review_status
+from utils.large_text_multilingual_runner import MANIFEST_NAME, _file_version, project_feedback_status, standard_review_status
 from utils.relay_runtime import RelayError, atomic_json
 from utils.workflow_order_binding import cells, pack_versions, service_identity, service_versions
 from utils.workflow_progress import _time, delivery_status, readback_forecast
@@ -386,11 +386,14 @@ def _trace(state, key, run, now):
         elif now - _time(run["started"]) >= HEARTBEAT_GRACE:
             info["state"] = "check_heartbeat"
         return info, None
-    _bound_config(state, path)
+    config = _bound_config(state, path)
     manifest = _read(path)
     if Path(manifest["manifest_path"]).resolve() != path or Path(manifest["work_dir"]).resolve() != path.parent:
         raise ValueError("mismatched manifest")
     status = delivery_status(manifest, now=now)
+    if feedback := project_feedback_status(manifest, config=config,
+                                           preparing=phase in {"active", "interrupted"} and not status["complete"]):
+        info["project_feedback"] = feedback
     info.update(current_phase=status["current_phase"], coverage=manifest.get("review_coverage"),
                 progress=status["accepted_progress"], remaining=status["estimated_active_remaining_seconds"])
     if live:
@@ -523,7 +526,7 @@ def snapshot(state, *, now=None, runtime=None):
     except errors:
         intact = False
     phases = {r["state"] for r in runs}
-    if not intact:
+    if not intact or (state["local"] and "incomplete_evidence" in phases):
         phase = "stale_evidence"
     elif state["delivery"]:
         phase = "delivered"
@@ -573,6 +576,8 @@ def _verified_scope(state, files, versions):
     """Count actual native cells, never repeated main batches or out-of-scope fixes."""
     primary = set()
     repairs = set()
+    feedback = {}
+    has_feedback = False
     for key, run in state["runs"].items():
         manifest = Path(key)
         _bound_config(state, manifest)
@@ -589,6 +594,14 @@ def _verified_scope(state, files, versions):
         versions.extend(_file_version(Path(f["path"])) for f in native["review_evidence"])
         languages = native["inputs"]["target_languages"]
         scope = cells(Path(native["artifacts"]["final_cache"]), languages, single_book=len(files) == 1)
+        if "project_followup" in native:
+            from utils.project_feedback import merge_followup
+            has_feedback = True
+            versions.append(native["project_followup"]["version"])
+            merge_followup(feedback, _read(Path(native["artifacts"]["project_followup"])), scope,
+                           single_book=len(files) == 1)
+        elif feedback.keys() & scope:
+            raise ValueError("repair omitted the original project feedback")
         if len(scope) != native["review_coverage"]["target_cells"]:
             raise ValueError("incomplete native scope")
         if not run["repair"] and primary & scope:
@@ -596,6 +609,8 @@ def _verified_scope(state, files, versions):
         (repairs if run["repair"] else primary).update(scope)
     if len(primary) != state["target_cells"] or not repairs.issubset(primary):
         raise ValueError("native business coverage mismatch; check main and repair scope")
+    if has_feedback:
+        return {"cells": len(feedback), "retest_cells": sum(c["retest_needed"] for c in feedback.values())}
 
 
 def _reject_conflict(record, state, delivery):
@@ -647,11 +662,14 @@ def _receipt(state, receipt, *, delivery=False):
                 or any(type(link.get(k)) is not int or link[k] != cells
                        for k in ("target_cells", "reviewed", "independent"))):
             raise ValueError("local release missing project gates, business coverage or final decision")
-        _verified_scope(state, files, versions)
+        feedback = _verified_scope(state, files, versions)
         qa = _within(state, link["qa"], work=False)
         if not qa.is_file() or not qa.stat().st_size or qa == path or qa in {Path(f["path"]) for f in files}:
             raise ValueError("separate QA required")
         versions.append(_file_version(qa))
+        if feedback:
+            from utils.project_feedback import check_feedback_qa
+            check_feedback_qa(qa, feedback)
     if not _intact(versions):
         raise ValueError("evidence changed during acceptance")
     return {"path": str(path), "files": files, "versions": versions}
@@ -670,7 +688,8 @@ def update(path, action, actor, revision, *, now=None, **args):
             raise ValueError("live process: no handoff or recovery")
         if state["local"] and action not in {"offer", "accept", "withdraw", "report", "delivered"}:
             raise ValueError("local scope is closed; do not rerun")
-        if state["local"] and action in {"offer", "accept"} and not _intact(state["local"]["versions"]):
+        if (state["local"] and action in {"offer", "accept", "delivered"}
+                and snapshot(state, now=now, runtime=state["runtime"])["phase"] == "stale_evidence"):
             raise ValueError("local receipt changed; verify before handing over")
         if action == "plan":
             _plan(state, args["task_dirs"], args["cells"])

@@ -910,7 +910,7 @@ def _template_request_row(
         and str(hit.get("source") or hit.get("CN") or hit.get("term") or "") in slot.source
     ]
     context = source_context(row)
-    if isinstance(context, dict) and context.get('text_type'):
+    if isinstance(context, dict):
         slot_context = {**context, "segment_source_context": slot.context}
     else:
         slot_context = f"{context or ''}; structured text segment; {slot.context}"

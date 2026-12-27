@@ -69,6 +69,34 @@ def _long_value(match: re.Match) -> str:
     return "x" * 12 if _TEXT_VALUE.search(match[0]) else "8888"
 
 
+def measured_sample(text: str, substitutions: list) -> str:
+    """Reconstruct a declared single-line control; never substitute the heuristic widths here."""
+    from utils.large_text_multilingual_gate import automatic_protected_tokens
+
+    values = iter(substitutions)
+    indexed = {}
+
+    def replace(match):
+        token = match[0]
+        sample = next(values, None)
+        if (not isinstance(sample, list) or len(sample) != 2 or sample[0] != token
+                or not isinstance(sample[1], str) or not sample[1].strip()):
+            raise ValueError("Invalid project memory: missing or reordered longest value")
+        value = sample[1]
+        if not token.startswith("%") or "$" in token:
+            if indexed.setdefault(token, value) != value:
+                raise ValueError("Invalid project memory: inconsistent repeated variable")
+        return value
+
+    pattern = re.compile(f"(?:{_VALUE.pattern})|(?:{SQUARE_PLACEHOLDER_PATTERN.pattern})")
+    sample = pattern.sub(replace, text)
+    if (list(values) or automatic_protected_tokens(sample) or _BREAK.search(sample) or "\n" in sample
+            or re.search(r"&#(?:0*(?:10|13|8232|8233)|x0*(?:a|d|2028|2029));|&NewLine;", sample, re.I)
+            or re.search(r"<[^>]+>", sample) or pattern.search(sample)):
+        raise ValueError("Invalid project memory: unresolved or unsupported measured sample")
+    return sample
+
+
 def fit_risk(source: str, target: str, lang: str, role: str, layout: str = "unknown",
              *, stress_unknown: bool = False) -> list[str]:
     """Flag relative width, variable pressure, extra lines and wrap resistance.

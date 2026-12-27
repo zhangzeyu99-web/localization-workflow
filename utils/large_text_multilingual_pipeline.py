@@ -32,7 +32,7 @@ from utils.relay_runtime import MAX_API_CONCURRENCY, RelayRuntime, atomic_json, 
 from utils.large_text_multilingual_proofread import AuditClient, ReviewClient, run_deep_proofread
 from utils.large_text_residue_repair import repair_cache_residue
 from utils.large_text_multilingual_runner import _file_version, build_manifest, full_review_evidence, load_manifest, save_manifest
-from utils.workflow_order_binding import service_identity, service_versions, verify_client
+from utils.workflow_order_binding import prepared_versions, service_identity, service_versions, verify_client
 from utils.xlsx_translation_writeback import verify_translation_cache, write_translation_workbooks
 from utils.quality_harness import scan_cache_surface
 
@@ -81,6 +81,7 @@ def _qa_summary(
     coverage: dict,
     usage: dict,
     focus: dict,
+    followup: dict | None = None,
 ) -> None:
     workbook = Workbook()
     sheet = workbook.active
@@ -109,6 +110,9 @@ def _qa_summary(
         ("Reverted changes", getattr(proof_summary, "reverted_changes", 0)),
         ("Final changed cells", getattr(proof_summary, "changed_cells", 0)),
     ]
+    if followup:
+        from utils.project_feedback import qa_metrics
+        values.extend(qa_metrics(followup).items())
     for row in values:
         sheet.append(row)
     sheet.column_dimensions["A"].width = 43
@@ -171,6 +175,10 @@ def run_pipeline(*, task_dir: Path, api_concurrency: int = 4, retry_failed: bool
                 snapshot.append({'path': str(Path(path).resolve()), 'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns})
         saved_config = work_dir / 'run_config.json'
         reuse_prepared = saved_config.exists()
+        if binding and kwargs.get("lqa_evidence"):
+            scope = (kwargs.get("lqa_scope") or "").split("@")
+            if scope[:2] != [Path(binding["project"]).name, binding["source_revision"]]:
+                raise ValueError("Project feedback scope differs from the order project or source revision")
         services = service_identity(serializable) if binding else None
         if saved_config.exists():
             previous = json.loads(saved_config.read_text(encoding='utf-8'))
@@ -190,6 +198,11 @@ def run_pipeline(*, task_dir: Path, api_concurrency: int = 4, retry_failed: bool
                                    ('retranslate_marked', False), ('target_langs', []), ('lqa_scope', None)]:
                 if previous['arguments'].get(field, default) != serializable.get(field, default):
                     raise ValueError(f'task binding changed: {field}; use a new task directory')
+            if kwargs.get("lqa_evidence") and ("feedback_binding" in previous
+                                              or (work_dir / "large_text_multilingual_manifest.json").exists()):
+                from utils.project_feedback import validate_feedback_pack
+                if not validate_feedback_pack(work_dir, previous):
+                    raise ValueError("Missing project feedback pack")
         # Do not reopen exhausted budgets before validating the original input and task.
         runtime = RelayRuntime(work_dir, limit=api_concurrency, retry_failed=False)
         try:
@@ -216,6 +229,8 @@ def run_pipeline(*, task_dir: Path, api_concurrency: int = 4, retry_failed: bool
                     return PipelineResult(**accepted)
             # A completed delivery's Excel receipt binds the original config modification time.
             record = {'arguments': serializable, 'source_snapshot': snapshot, 'style_hint': style_hint}
+            if kwargs.get("lqa_evidence") and reuse_prepared and "feedback_binding" in previous:
+                record["feedback_binding"] = previous["feedback_binding"]
             if binding:
                 record.update(order=binding, services=services, service_versions=service_versions(serializable))
             if not binding or not reuse_prepared:
@@ -313,11 +328,20 @@ def _run_pipeline(
     work_dir = task_dir / "_work" / "large_text_multilingual"
     existing_manifest = work_dir / 'large_text_multilingual_manifest.json'
     stats_path = work_dir / 'prepare_stats.json'
+    if lqa_evidence:
+        from utils.project_feedback import layout_snapshot, validate_feedback_pack
+        config_path = work_dir / "run_config.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        layouts = layout_snapshot(inputs)
+        if "feedback_binding" in config and not (existing_manifest.is_file() and stats_path.is_file()):
+            raise ValueError("Missing original project feedback pack manifest")
     reuse_prepared = reuse_prepared and existing_manifest.exists() and stats_path.exists()
     if reuse_prepared:
         stats = json.loads(stats_path.read_text(encoding='utf-8'))
         if retranslate_marked and task_mode == 'review':
             reuse_prepared = stats.get('retranslate_marker_policy') == RETRANSLATE_MARKER_POLICY
+    if lqa_evidence and not reuse_prepared and "feedback_binding" in config:
+        raise ValueError("Cannot replace a bound project feedback pack")
     if reuse_prepared:
         values = {field: stats[field] for field in PackArtifacts.__dataclass_fields__}
         for field in ('items_jsonl', 'source_rows_jsonl', 'prepare_stats'):
@@ -337,6 +361,16 @@ def _run_pipeline(
             lqa_scope=lqa_scope,
             retranslate_marked=retranslate_marked,
         )
+    if lqa_evidence:
+        if not reuse_prepared:
+            config["feedback_binding"] = dict(layouts=layouts, scope=lqa_scope, pack=prepared_versions(work_dir))
+            if config_version and _file_version(config_path) != config_version:
+                raise ValueError("Configuration changed during preparation")
+            atomic_json(config_path, config)
+            config_version = _file_version(config_path)
+        pinned = validate_feedback_pack(work_dir, config)
+        if _file_version(pack.items_jsonl) != pinned:
+            raise ValueError("Redirected project feedback pack")
     manifest = load_manifest(existing_manifest) if reuse_prepared else build_manifest(
         work_dir=work_dir,
         items_jsonl=pack.items_jsonl,
@@ -583,6 +617,16 @@ def _run_pipeline(
         raise ValueError("missing or inconsistent physical review coverage before export")
     focus_path = work_dir / "editorial_focus.json"
     manifest["artifacts"]["editorial_focus"] = str(focus_path)
+    if lqa_evidence:
+        from utils.project_feedback import feedback_report
+
+        report = feedback_report(_read_jsonl(pack.items_jsonl), _read_jsonl(final_cache))
+        followup = work_dir / "project_followup.json"
+        _write_json(followup, report)
+        manifest["inputs"]["feedback_pack"] = validate_feedback_pack(work_dir, config)
+        manifest["artifacts"]["project_followup"] = str(followup)
+        manifest["project_followup"] = {"version": _file_version(followup), "cells": len(report["cells"]),
+                                        "retest_cells": report["retest_cells"]}
     if proof_summary:
         manifest["artifacts"]["final_editorial_focus"] = str(work_dir / "final_editorial_focus.json")
     manifest["review_coverage"] = coverage
@@ -630,7 +674,7 @@ def _run_pipeline(
         cache_result=lint_result,
         readback_result=None,
         proof_summary=proof_summary,
-        coverage=coverage, usage=usage, focus=focus,
+        coverage=coverage, usage=usage, focus=focus, followup=manifest.get("project_followup"),
     )
 
     readback_path = work_dir / "readback_gate.json"
@@ -678,7 +722,7 @@ def _run_pipeline(
         cache_result=lint_result,
         readback_result=readback_result,
         proof_summary=proof_summary,
-        coverage=coverage, usage=measurement["relay"], focus=focus,
+        coverage=coverage, usage=measurement["relay"], focus=focus, followup=manifest.get("project_followup"),
     )
     retro = {
         "measurement": measurement,

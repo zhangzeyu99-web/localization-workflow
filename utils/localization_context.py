@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-import json
 from pathlib import Path
+import re
 
 from utils.localization_quality_policy import is_spoken_turn, known_label, split_purpose
-from utils.localization_tradeoffs import COMPACT_ROLES, copy_role
+from utils.localization_tradeoffs import COMPACT_ROLES, copy_role, is_compact_copy
+from utils.structured_text_template import _strict_json_loads
 
 
 _FIELDS = {
@@ -34,9 +35,9 @@ def enrich_context(context, source, columns, values):
     if role == "story":
         fields = ("scene", "speaker", "addressee")
     elif role in COMPACT_ROLES | {"art", "title"}:
-        fields = ("screen", "feature", "series") if role in {"name", "title"} else ("screen", "feature")
+        fields = ("screen", "feature", "series")
     elif role in {"commerce", "rule", "notice"}:
-        fields = ("feature",)
+        fields = ("feature", "series")
     else:
         fields = ()
     details = {}
@@ -93,7 +94,7 @@ _EDITORIAL_LESSONS = {
 }
 
 
-def _apply_editorial_cases(cases, lookup, lang, locale, counts):
+def _apply_editorial_cases(data, lookup, lang, locale, counts):
     """Bind both sides of an explicit review example within this workbook and revision."""
     from utils.large_text_multilingual_gate import pair_integrity_issues
 
@@ -114,7 +115,7 @@ def _apply_editorial_cases(cases, lookup, lang, locale, counts):
             raise ValueError("Editorial case position, source or current translation changed")
         return row
 
-    for case in cases:
+    for case in data.get("editorial_cases", []):
         # Scope comes exclusively from the checked envelope; reject conflicting local overrides.
         if any(field in case for field in ("scope", "workbook", "lang", "locale", "review_revision")):
             raise ValueError("Editorial case cannot override the LQA scope")
@@ -139,6 +140,7 @@ def _apply_editorial_cases(cases, lookup, lang, locale, counts):
             raise ValueError("Editorial example needs a distinct, valid revision and a different target")
         role = copy_role(origin)
         if (role == "story" and not (is_spoken_turn(origin) and is_spoken_turn(target))
+                or kind == "layout" and not (is_compact_copy(origin) and is_compact_copy(target))
                 or role not in lesson[1] or copy_role(target) != role or origin["sheet"] != target["sheet"]
                 or origin.get("source_mode") != target.get("source_mode")):
             raise ValueError("Editorial case purpose or source scope mismatch")
@@ -146,32 +148,78 @@ def _apply_editorial_cases(cases, lookup, lang, locale, counts):
         for row in (origin, target):
             ctx = row["context"]
             actual = ctx.get(position) or (row.get("_binding_screen") if position == "screen" else None)
-            if (not case.get(position) or actual != case[position] or not case.get("text_type")
+            if (not known_label(case.get(position)) or actual != case[position] or not case.get("text_type")
                     or split_purpose(ctx.get("text_type", ""))[0] != case["text_type"]):
                 raise ValueError("Editorial case screen, scene or copy type mismatch")
-        hint = {"principle": lesson[2], "exception": lesson[3]}
+        left, right = origin["context"], target["context"]
+        if any(left.get(k) != right.get(k) for k in ("feature", "series", "speaker", "addressee")):
+            raise ValueError("Editorial case feature, series or speaker direction changed")
+        for side, ctx in ((case["origin"], left), (case["apply_to"], right)):
+            if any(side.get(k, case.get(k)) != ctx.get(k) or case.get(k, ctx.get(k)) != ctx.get(k)
+                   for k in ("feature", "series", "speaker", "addressee")):
+                raise ValueError("Editorial case feature, series or speaker direction changed since approval")
+        if role == "story" and (not all(known_label(left.get(k)) for k in ("speaker", "addressee"))
+                                or left["speaker"] == left["addressee"]):
+            raise ValueError("Editorial case needs a known speaker and listener")
+        if kind == "function" and not known_label(left.get("feature")) and (
+                origin["translation_source"] != target["translation_source"]):
+            raise ValueError("Editorial case needs the same feature or source meaning")
+        if target.get("project_memory", {}).get(lang, {}).get("copy") == "preserve":
+            raise ValueError("Editorial case cannot override protected wording")
+        hint = {"principle": lesson[2], "exception": lesson[3],
+                "_binding": [data["scope"], data["review_revision"], origin["key"], target["key"]]}
         hints = target["context"].setdefault("editorial_hint", {"translations": {}})["translations"]
         if lang in hints:
             raise ValueError("Duplicate editorial case for the same target")
         hints[lang] = hint
+        target.setdefault("editorial_links", {})[lang] = {
+            "scope": data["scope"], "review_revision": data["review_revision"],
+            "origin": origin["key"], "kind": kind, "lesson": case["lesson"],
+        }
         counts["editorial_bound"] += 1
 
 
-def apply_feedback(rows: list[dict], path: Path | None, scope: str | None, languages: list[str]) -> dict:
+def apply_feedback(rows: list[dict], path: Path | None, scope: str | None, languages: list[str], *,
+                   ledger=(), projects=None) -> dict:
     if path is None and not scope:
         return {}
     if not path or not scope or len(scope.split("@")) != 3:
         raise ValueError("LQA evidence requires project@build@locale")
-    data = json.loads(path.read_text(encoding="utf-8-sig"))
-    fields = ("editorial_cases", "observations")
-    if (not isinstance(data, dict) or not any(field in data for field in fields)
+    payload = _strict_json_loads(path.read_text(encoding="utf-8-sig"))
+    exports = payload if isinstance(payload, list) else [payload]
+    project, build, requested = scope.split("@")
+    locales = requested.split(",")
+    if (not known_label(project) or not known_label(build) or len(exports) != len(locales)
+            or any(not isinstance(data, dict) or not all(isinstance(data.get(k), str)
+                                                         for k in ("scope", "workbook", "lang")) for data in exports)
+            or any(not re.fullmatch(r"[A-Za-z]{2,3}(?:-[A-Z]{2})?", code) for code in locales)
+            or len({data.get("workbook") for data in exports}) != 1
+            or len({data.get("lang") for data in exports}) != len(locales)):
+        raise ValueError("LQA scope needs one export per requested target in one workbook")
+    counts = Counter()
+    expected = {f"{project}@{build}@{code}" for code in locales}
+    for data in exports:
+        if data.get("scope") not in expected:
+            raise ValueError("LQA scope, version or locale mismatch")
+        expected.remove(data["scope"])
+        workbook = data.get("workbook")
+        if (not workbook or not any(row["source_file"] == workbook for row in rows)
+                or (projects or {}).get(workbook, project) != project):
+            raise ValueError("LQA scope does not match the input workbook or project")
+        _apply_export(data, rows, languages, ledger, counts)
+    return dict(counts)
+
+
+def _apply_export(data, rows, languages, ledger, counts):
+    fields = ("editorial_cases", "observations", "project_memory")
+    if (not any(field in data for field in fields)
             or not all(isinstance(data.get(field, []), list) for field in fields)):
-        raise ValueError("Expected editorial_cases or observations lists")
+        raise ValueError("Expected editorial_cases, observations or project_memory lists")
     lang = data.get("lang")
-    project, build, locale = scope.split("@")
+    scope = data["scope"]
+    locale = scope.split("@")[2]
     language = locale.split("-")[0].upper()
-    if (data.get("schema") != "lqa-context-v1" or data.get("scope") != scope
-            or not project.strip() or not build.strip() or not locale.strip() or not str(data.get("review_revision") or "").strip()
+    if (data.get("schema") != "lqa-context-v1" or not known_label(data.get("review_revision"))
             or data.get("writeback_approved") is not False or lang not in languages
             or lang != {"ID": "IDN"}.get(language, language)
             or (lang == "PT" and locale not in {"pt-PT", "pt-BR"})):
@@ -179,12 +227,20 @@ def apply_feedback(rows: list[dict], path: Path | None, scope: str | None, langu
     lookup = defaultdict(list)
     for row in rows:
         if row["source_file"] == data["workbook"] and row.get("id") and row["id"] != "None":
+            if (row.get("_binding_regions", {}).get(lang, locale.lower()) != locale.lower()
+                    or any(hit.get("target_regions", {}).get(lang, locale.lower()) != locale.lower()
+                           for hit in row.get("term_hits", []))):
+                raise ValueError("LQA locale conflicts with the target or glossary column")
             lookup[(row["sheet"], row["id"])].append(row)
-    counts = Counter()
+    seen_issues = set()
     for obs in data.get("observations", []):
         if not isinstance(obs, dict) or any(field in obs for field in
                                             ("scope", "workbook", "lang", "locale", "review_revision")):
             raise ValueError("LQA observation cannot override the workbook or language scope")
+        if "issue_id" in obs:
+            if not known_label(obs["issue_id"]) or obs["issue_id"] in seen_issues:
+                raise ValueError("Missing or ambiguous LQA issue ID")
+            seen_issues.add(obs["issue_id"])
         matches = lookup.get((obs["sheet"], obs["key"]), [])
         if not matches:
             counts["out_of_scope"] += 1
@@ -195,7 +251,7 @@ def apply_feedback(rows: list[dict], path: Path | None, scope: str | None, langu
         context = row["context"]
         role = copy_role(row)
         if (row.get("_missing_business_id") or row["cn"] != obs["cn"] or row.get("retranslate_marked") or role == "general"
-                or role != obs["role"] or not isinstance(context, dict) or not obs.get("screen")
+                or role != obs["role"] or not isinstance(context, dict) or not known_label(obs.get("screen"))
                 or row.get("_binding_locale", context.get("locale", locale)) != locale
                 or (row.get("source_mode") in {"en", "cn+en"} and obs.get("reference_en") != row.get("reference_en"))
                 or context.get("screen", row.get("_binding_screen")) != obs["screen"]
@@ -206,6 +262,12 @@ def apply_feedback(rows: list[dict], path: Path | None, scope: str | None, langu
         if state not in ("pending", "failed", "passed") or kind not in ("translation", "layout", "assembly"):
             raise ValueError("Invalid LQA evidence class")
         counts[kind + "_" + state] += 1
+        # Legacy observations can lack an issue ID. Keep them visible, never use them to pin a frame.
+        row.setdefault("lqa_links", {}).setdefault(lang, []).append({
+            "scope": scope, "review_revision": data["review_revision"],
+            **{key: obs.get(key) for key in ("issue_id", "kind", "screen", "timestamp", "batch_id",
+                                            "original", "retest", "approved_reference")},
+        })
         if kind != "translation" or state != "passed":
             continue
         text = obs.get("approved_reference")
@@ -215,11 +277,14 @@ def apply_feedback(rows: list[dict], path: Path | None, scope: str | None, langu
         from utils.large_text_multilingual_gate import pair_integrity_issues
         if pair_integrity_issues(row, lang, text):
             raise ValueError("LQA retested text fails integrity checks for the current source")
-        reference = {"locale": locale, "retested_text": text, "available_width_px": width}
+        reference = {"locale": locale, "retested_text": text, "available_width_px": width,
+                     "_binding": [scope, data["review_revision"], row["key"]]}
         existing = context.setdefault("screen_evidence", {"translations": {}})["translations"]
         if existing.setdefault(lang, reference) != reference:
             raise ValueError("Conflicting retested wording or display widths")
         if row["seed_origin"] == "history":
             row["seed_origin"] = "api"
-    _apply_editorial_cases(data.get("editorial_cases", []), lookup, lang, locale, counts)
-    return dict(counts)
+    if data.get("project_memory"):
+        from utils.project_feedback import bind_memory
+        bind_memory(data, lookup, ledger, counts)
+    _apply_editorial_cases(data, lookup, lang, locale, counts)

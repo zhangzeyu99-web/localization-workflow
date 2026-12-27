@@ -37,6 +37,8 @@ def focus_reasons(row: dict, *, include_narrow: bool = False) -> list[str]:
         reasons.append("reported_risk")
     if ctx.get("editorial_hint") or ctx.get("screen_evidence"):
         reasons.append("screen_evidence")
+    if ctx.get("project_rules"):
+        reasons.append("project_rules")
     if str(row.get("reference_en_status") or "").startswith("conflict:"):
         reasons.append("source_conflict")
     evidence = row.get("dialogue_evidence")

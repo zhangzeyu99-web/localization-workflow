@@ -329,6 +329,30 @@ def _file_version(path: Path) -> dict:
     return {"path": str(path.resolve()), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
 
 
+def project_feedback_status(manifest: dict, *, base: Path = Path("."), preparing=False, config=None) -> dict:
+    """UI observations do not prove that a final workbook fits the game."""
+    inputs = manifest["inputs"]
+    root = (base / manifest["work_dir"]).resolve()
+    if config is None:
+        config = read_json(root / "run_config.json")
+    from utils.project_feedback import validate_feedback_pack
+    pinned = validate_feedback_pack(root, config)
+    path = manifest.get("artifacts", {}).get("project_followup")
+    if (not path and "project_followup" not in manifest and "feedback_pack" not in inputs
+            and (not pinned or preparing)):
+        return {}
+    report = root / "project_followup.json"
+    pack = base / inputs["items_jsonl"]
+    receipt = manifest.get("project_followup", {})
+    if (not path or not pinned or inputs.get("feedback_pack") != pinned
+            or (base / path).resolve() != report or not report.is_file()
+            or receipt.get("version") != _file_version(report)
+            or not pack.is_file() or inputs.get("feedback_pack") != _file_version(pack)):
+        raise ValueError("Missing or stale project feedback report")
+    return {"report": str(report), "retest_cells": receipt["retest_cells"],
+            "client_fit_verified": False, "writeback_approved": False}
+
+
 def _verify_review_targets(initial: Path, final: Path, languages: list[str], cells: int, receipts: dict) -> None:
     """Bind paired receipts to the actual draft, including repeated rows and template slots."""
     from utils.large_text_multilingual_executor import _read_jsonl
@@ -409,6 +433,17 @@ def full_review_evidence(manifest: dict, cache: Path, cells: int, *, rescan: boo
         raise ValueError("missing full/all review evidence") from exc
     proof = read_json(summary)
     inputs = manifest["inputs"]
+    feedback = project_feedback_status(manifest, base=base)
+    if feedback and rescan:
+        from utils.large_text_multilingual_executor import _read_jsonl
+        from utils.project_feedback import feedback_report
+
+        expected = feedback_report(_read_jsonl(base / inputs["items_jsonl"]), _read_jsonl(cache))
+        if (read_json(Path(feedback["report"])) != expected or manifest["project_followup"]["cells"] != len(expected["cells"])
+                or feedback["retest_cells"] != expected["retest_cells"]):
+            raise ValueError("Project feedback report does not match the selected targets")
+        from utils.project_feedback import check_feedback_qa
+        check_feedback_qa(base / manifest["delivery_dir"] / "QA摘要.xlsx", manifest["project_followup"])
     languages = inputs["target_languages"]
     saved = manifest.get("review_evidence")
     # v2 rejected controller-generated REVERTs but did not bind the gameplay
@@ -516,6 +551,8 @@ def _excel_binding(manifest_path: Path) -> tuple:
         raise ValueError("native cache and readback scope mismatch")
     if manifest.get("review_evidence") is not None:
         full_review_evidence(manifest, cache, gate["checked_target_cells"], base=base)
+    else:
+        project_feedback_status(manifest, base=base, config=config)
     paths = [manifest_path, config_path, cache, *files, *(Path(item["path"]) for item in snapshots)]
     versions = [_file_version(p) for p in paths]
     if versions[-len(snapshots):] != snapshots:
@@ -554,7 +591,10 @@ def standard_review_status(manifest_path: Path, *, rescan: bool = False) -> dict
             _, _, cache, langs, bound, _ = _excel_binding(manifest_path)
             full_review_evidence(manifest, cache, bound["checked_rows"] * len(langs), rescan=True,
                                  base=_evidence_base(manifest, manifest_path))
-        return {"verified": True, "scope": "native_only", "coverage": manifest["review_coverage"]}
+        status = {"verified": True, "scope": "native_only", "coverage": manifest["review_coverage"]}
+        if feedback := project_feedback_status(manifest, base=_evidence_base(manifest, manifest_path)):
+            status["project_feedback"] = feedback
+        return status
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         return {"verified": False, "reason": str(exc)}
 
@@ -566,6 +606,14 @@ def verify_excel_delivery(manifest_path: Path) -> dict:
 
     receipt_path = manifest_path.resolve().parent / "native_excel_acceptance.json"
     sources, files, cache, languages, bound, inputs = _excel_binding(manifest_path)
+    manifest = load_manifest(manifest_path)
+    if manifest.get("project_followup"):
+        base = _evidence_base(manifest, manifest_path)
+        if manifest["inputs"].get("proofread_mode") == "full" and manifest["inputs"].get("audit_policy", "all") == "all":
+            full_review_evidence(manifest, cache, bound["checked_rows"] * len(languages), base=base, rescan=True)
+        else:
+            from utils.project_feedback import check_feedback_qa
+            check_feedback_qa(files[-1], manifest["project_followup"])
     write_json(receipt_path, {"state": "not_verified", "readback_verified": False})
     result = verify_translation_cache(files[0].parent, cache, languages, inputs=sources)
     if result["hard_blockers"] or not result["checked_target_cells"]:
@@ -828,14 +876,15 @@ def main(argv: list[str] | None = None) -> int:
     pack.add_argument("--task-mode", choices=["translate", "review"], default="translate")
     for entry in (run, pack):
         entry.add_argument("--lqa-evidence", type=Path, help="Confirmed local LQA feedback JSON, never a writeback grant")
-        entry.add_argument("--lqa-scope", help="Exact project@build@locale of the observed UI")
+        entry.add_argument("--lqa-scope", help="Exact project@build@locale or project@build@en,fr for bundled exports")
 
     args = parser.parse_args(argv)
     if args.command in {"prepare", "prepare-pack", "record-smoke"}:
         root = args.manifest.parent if args.command == "record-smoke" else args.work_dir
         config = root / "run_config.json"
-        if (root / "task.lock").exists() or (config.exists() and read_json(config).get("order")):
-            raise ValueError("cannot replace an active or coordinated native run")
+        if (root / "task.lock").exists() or (config.exists() and (
+                args.command != "record-smoke" or read_json(config).get("order"))):
+            raise ValueError("cannot replace an active or coordinated native run; use a fresh prepare directory")
     if args.command == "prepare-pack":
         from dataclasses import asdict
 

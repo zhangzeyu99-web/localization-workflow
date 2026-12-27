@@ -57,6 +57,36 @@
 - `text_type` 使用拆分后的小写类型头；英文主源和双源还要在两边分别提供当前 `reference_en`。绑定示例见 [范围验证](../tests/test_localization_context.py)。地区葡语必须明确区分 `pt-PT`、`pt-BR`。
 - 离线比较：`scripts/run_quality_harness.py <标注.json> --review-predictions <答复.json> --json`，用唯一名称对齐 `review_cases` 与答复列表，见 [用例](../tests/test_editorial_p1.py)。替代译法未获确认时待复核，不按字符降幅验收。详见 [短译取舍](readability-abbreviation-gate.md)。
 
+### 项目反馈和实机复测
+
+可选，沿用 `prepare-pack` / `run` 的 `--lqa-evidence` 和 `--lqa-scope`。执行方只依据本单已有确认记录整理，不要求用户逐项填表。没有证据就沿用词表、两轮校对与保守估宽，不扫描历史单。普通入口的布局提示不等于已绑定逐格裁决。
+
+- 单语沿用视频审计的原生导出；多语仅合并同一工作簿的导出为数组，如 `--lqa-scope 'demo@25@en,fr'`，各自的 `scope` 为 `demo@25@en`、`demo@25@fr`。一个目标列只收一份，须与地区列和明确地区的目标表头一致。登记单严格核对项目目录名和本次 `source_revision`；无法确认画面与本次源版本一致时不要套用。非登记输入能由项目 `_work` 根或布局策略确认项目时还要核目录。
+- 同一任务初次准备即绑定反馈包、布局策略（含未配置）及原始范围。恢复前核对，禁止用 `prepare-pack` 覆盖运行目录。重试仅发当前语种的必要术语和提示；纯文本槽不接收整格复测稿。正式读回核对实际终稿、待复测报告与 QA 计数。历史无编号反馈仍跟进，但不能绑定为实测帧。
+- `editorial_cases` 的原则只给指定行和语种，不能覆盖锁定稿。同屏不同功能或系列不套用；玩法须同功能或同主源，台词须明确同场、同说话人和同受话人。当前行有 `feature/series/speaker/addressee` 时，在案例或双方记录中明确相应原始身份。遇到未经确认、可疑压缩或换源的例子，不生成改稿指令。
+- 可给本地副本增加 `project_memory`。以下是已确认的现译短按钮示例，实际记录须与本批完全相符。它只能保护这一格，不能跳过审校、术语、格式、机制或实际长度硬门禁。
+
+```json
+{
+  "schema": "lqa-context-v1", "scope": "demo@25@en", "lang": "EN",
+  "workbook": "game.xlsx", "review_revision": "r16", "writeback_approved": false,
+  "observations": [],
+  "project_memory": [{
+    "sheet": "Game", "key": "reward", "row": 2, "cn": "领取", "target": "Claim",
+    "role": "control", "text_type": "按钮", "screen": "Shop", "source_mode": "cn",
+    "confirmed": true, "copy": "preserve", "layout": "fixed"
+  }]
+}
+```
+
+1. `key` 为业务 ID，`row` 为实际行号。源模式、原文、目标原值（新译留空串）、原始用途、相关屏幕、场景、功能、系列、说话人和对象须按当前输入绑定。英文作主源或参考时还要绑定有效 `reference_en`。遇到重号、缺用途、版本或证据冲突需重新核对。仅传当前目标语的必要提示；不向模型传本地回执、权限或测量明细。
+2. `copy: preserve` 仅锁定已有稿；`review` 允许有依据的修改，不要求改字。`layout: fixed/flexible` 只描述控件能力，不授予改 UI 权限。对白的 `relationship` 和 `address` 按说话人到听者的方向使用，拒绝未知关系。可选 `term` 的 `source/concept_id/target/version` 必须与实际选中义项及词表记录一致。绑定的独立名称核定名和已批准变体，句中不硬套孤立词形。只改变词表版本时，`term-impact` 仅提示已绑定且受影响的格，不写共享词表。
+3. 可选 `fit` 只收确认过的单行纯文本测量。按唯一 `issue_id` 对回同版视频的 `batch_id/timestamp`、屏幕、原译和可用宽度，带上控件 `control`、实际字体 `font/font_px`、文字实宽 `width_px`、`longest_confirmed: true`、依次替入的 `longest_values`（如 `[["{0}","9999"]]`）和展开后的 `rendered`。有控件列还要核对控件。未确认的上限、缺帧、复杂富文本不得当作测量。布局和组装问题只回到 LQA，不强迫改词。
+4. 查看 `prepare_stats.json` 中的绑定数量和 `project_followup.json` 中的原位置、终稿、帧和复测状态。超过实宽要排查；文字变化后不继承旧测量；单帧宽度不等于全 UI 验收。QA、`verify-standard`、原单状态分列待复测数。报告或绑定数据变化会使回执失效。原生验证只代表文案与文件；若项目要求实机验收，复测未完不得按已验收外发。
+5. 有项目反馈时，实际交给下一线程的 QA 也要有 `Summary` 页的 `Bound project feedback (cells)` 和 `Game retest still needed (cells)` 两个整数。多批按最终业务格计，返修必须带回该格原问题，不能用另一个问题覆盖或通过汇总清零。布局、项目名、原版本、地区、准备包或验收证据冲突时，核对原单及变更原因；不要清空断点重发已审内容。
+
+范围与反例见 [反馈测试](../tests/test_project_feedback.py)。本功能不改视频审计源件、不授予线上写入或工作台权限。
+
 ## 稳定 API 执行补充
 
 翻译、逐句校对和独立二审统一由中转 API 执行，不消耗正文处理的 Codex 订阅额度，不自动回退 subagent。总并发默认4、最多5，跨语言和角色共用；新增 `--task-mode review`、`resume` 和独立校对/二审配置。失败分类、逐格重试、任务锁、费用边界和验收见 `RELAY_STABLE_EXECUTION.md`。
