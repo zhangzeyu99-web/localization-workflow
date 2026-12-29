@@ -11,7 +11,7 @@ from utils.ui_fit_risk import fit_risk
 # Ask what a player would infer. These are questions, not extra source facts.
 _CONTINUITY = "continuity: which item or round does the next clause refer to?"
 _READINGS = tuple((re.compile(pattern), question) for pattern, question in (
-    (r"集中|累计|累积|同一|同时|叠加", "scope: same object, cumulative or simultaneous?"),
+    (r"集中|累计|累积|累加|次数相加|同一|同时|叠加", "scope: same object, cumulative or simultaneous?"),
     (r"消耗|兑换|返还|退回|找回|领取.{0,10}任务", "direction: what is spent, received or restored?"),
     (r"限购|每(?:次|日|天|周|月|单|轮|赛季|个?账[户号])|首次|剩余次数", "reset: when and for which unit does this apply?"),
     (r"资格|概率|机会|必得|未拥有|以下之一|随机", "promise: eligibility, chance, choice or guarantee?"),
@@ -79,9 +79,12 @@ def spoken_check(source: str) -> str:
 
 
 def player_checks(source: str, role: str) -> list[str]:
-    if role not in {"general", "control", "counter", "rule", "commerce", "notice"}:
+    if role not in {"general", "control", "counter", "rule", "commerce", "notice", "instruction"}:
         return []
-    return [question for pattern, question in _READINGS if pattern.search(source)]
+    checks = [question for pattern, question in _READINGS if pattern.search(source)]
+    if role == "instruction" and re.search(r"点击|点按|长按|轻触|滑动|拖动|拖到|拖拽", source):
+        checks.append("gesture: can the player tell how to act, on which object and where?")
+    return checks
 
 
 def gameplay_questions(questions: list[str]) -> bool:
@@ -121,6 +124,12 @@ def compare_copy(source: str, target: str, lang: str, role: str, layout: str, *,
 
 def comparison_guide(rows: list[dict]) -> str:
     guide = ""
+    if any(row.get("name_words") for row in rows):
+        guide += (" Only for each listed name_words language, prefer one or two words within max."
+                  " The cap is not a target. Exclude only standalone prepositions; count articles,"
+                  " contractions, numbers and invented hyphenated parts. Keep a correct short draft."
+                  " Retain the core object and its identifying detail. No clipping, forced compounds"
+                  " or lost distinctions. Flag irreducible conflicts rather than sacrificing meaning.")
     if any(row.get("player_checks") for row in rows):
         guide += (" Read back player_checks from the target as a player before deciding. Compare to the"
                   " source. Trace conditions and pronouns across clauses, especially after a reset or an exception."

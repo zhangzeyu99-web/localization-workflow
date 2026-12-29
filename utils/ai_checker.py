@@ -12,7 +12,7 @@ from utils.term_checker import TERM_REVIEW_ISSUE_TYPES
 from utils.language_config import LANGUAGE_NAMES, language_name
 from utils.localization_quality_policy import localization_quality_policy
 from utils.editorial_signals import comparison_guide
-from utils.localization_tradeoffs import role_guidance, transport_row
+from utils.localization_tradeoffs import role_guidance, scoped_copy_issue, transport_row
 
 SHORT_TRANSLATION_REVIEW_POLICY = (
     "Use an existing suggested short translation as the baseline when supplied; otherwise use the "
@@ -286,7 +286,7 @@ def _review_roles(rows: list[dict], lang: str) -> tuple[list[str], str]:
         wires.append(wire)
         role = wire.get("copy_role", "general")
         roles.append(role)
-        evidence = {field: wire[field] for field in ("player_checks", "layout", "fit_checks") if field in wire}
+        evidence = {field: wire[field] for field in ("player_checks", "layout", "fit_checks", "name_words") if field in wire}
         ctx = wire.get("context")
         if isinstance(ctx, dict) and ctx.get("type_detail"):
             evidence.update(text_type=ctx.get("text_type"), type_detail=ctx["type_detail"])
@@ -971,6 +971,15 @@ def merge_review_batches(
                 raise ValueError(f"Row {row_id} no longer exists for merge")
             if row.get("ui_context", {}) != getattr(state, "ui_context", {}):
                 raise ValueError(f"UI context drift before merge in {manifest_path.name} for row {row_id}")
+            context = getattr(state, "ui_context", {}) or {}
+            if context and (decision := decisions.get(row_id)):
+                selected = decision.corrected_translation if decision.action == "FIX" else state.fixed_translation
+                lang = manifest["lang"].upper()
+                if context.get("name_word_limits") and set(context["name_word_limits"]["translations"]) != {lang}:
+                    raise ValueError(f"Name budget language mismatch for row {row_id}")
+                scoped = {"context": context, "source": state.original, "source_mode": getattr(state, "source_mode", "cn")}
+                if problem := scoped_copy_issue(scoped, lang, selected):
+                    raise ValueError(f"Row {row_id}: {problem}")
             current_fingerprint = build_row_fingerprint(
                 row_id,
                 str(state.original),

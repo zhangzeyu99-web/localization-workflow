@@ -9,6 +9,7 @@ import sys
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 
 from utils.large_text_multilingual_runner import MANIFEST_NAME, _file_version, project_feedback_status, standard_review_status
@@ -165,7 +166,7 @@ def open_order(project, key, source_revision, actor, *, endpoint="local", task_d
             raise ValueError(f"order already registered; read status, do not open another run: {path}")
         if task_dirs or cells is not None:
             _plan(state, task_dirs, cells)
-        _save(path, state, "open", actor, now)
+        _save(path, state, "open", actor, now, promised_by=state["promised_by"])
     return path
 
 
@@ -203,7 +204,7 @@ def _binding(state):
     return {k: state[k] for k in ("project", "key", "source_revision", "runtime")}
 
 
-def _bound_config(state, path):
+def _bound_config(state, path, *, manifest=None):
     source = path.parent / "run_config.json"
     config = _read(source)
     run = state["runs"][str(path)]
@@ -212,9 +213,16 @@ def _bound_config(state, path):
             or (saved and saved != _file_version(source))
             or _manifest(config["arguments"]["task_dir"]) != path):
         raise ValueError("wrong task directory, order or build")
-    if run.get("pack") and pack_versions(path, _read(path), config) != run["pack"]:
+    if run.get("pack") and pack_versions(path, manifest if manifest is not None else _read(path), config) != run["pack"]:
         raise ValueError("prepared inputs changed; inspect this order")
     return config
+
+
+def observation_plan(rows):
+    """Fixed before translation: at most eight evenly spaced physical rows, every language."""
+    count = min(rows, 8)
+    return {"rule": "spread-v1", "rows": rows,
+            "indices": [(2 * i + 1) * rows // (2 * count) for i in range(count)]}
 
 
 def bind_prepared(order, manifest, config_version):
@@ -238,14 +246,17 @@ def bind_prepared(order, manifest, config_version):
             if key == str(manifest) or other["repair"] or not other.get("pack"):
                 continue
             prior = Path(key)
-            _bound_config(state, prior)
-            primary.update(cells(prior.parent / "source_rows.jsonl", _read(prior)["inputs"]["target_languages"]))
+            previous = _read(prior)
+            _bound_config(state, prior, manifest=previous)
+            primary.update(cells(prior.parent / "source_rows.jsonl", previous["inputs"]["target_languages"]))
         if not run["repair"] and (current & primary or len(current | primary) > state["target_cells"]):
             raise ValueError("duplicate or excess primary business cells; no request sent")
         if run["repair"] and not current.issubset(primary):
             originals = {c[1:] for c in primary}
             if len(originals) != len(primary) or any(c[1:] not in originals for c in current):
                 raise ValueError("ambiguous or unexpected repair scope; no request sent")
+        if not run["repair"] and not run.get("resumed"):
+            run["observation_plan"] = observation_plan(len(current) // len(native["inputs"]["target_languages"]))
         run["pack"] = pack
         atomic_json(order, state)
 
@@ -386,8 +397,8 @@ def _trace(state, key, run, now):
         elif now - _time(run["started"]) >= HEARTBEAT_GRACE:
             info["state"] = "check_heartbeat"
         return info, None
-    config = _bound_config(state, path)
     manifest = _read(path)
+    config = _bound_config(state, path, manifest=manifest)
     if Path(manifest["manifest_path"]).resolve() != path or Path(manifest["work_dir"]).resolve() != path.parent:
         raise ValueError("mismatched manifest")
     status = delivery_status(manifest, now=now)
@@ -506,6 +517,22 @@ def _forecast(state, runs, manifests, now):
     return {}
 
 
+def _next_action(phase, fresh):
+    if phase in STOPPED:
+        return None
+    return {"awaiting_ack": "confirm_handoff", "awaiting_receipt": "verify_receipt",
+            "awaiting_acceptance": "finish_readback", "blocked": "inspect_blocker",
+            "stale_evidence": "check_evidence", "version_mismatch": "use_pinned_version",
+            "awaiting_scope": "check_scope", "ready": "check_claim"}.get(
+                phase, "check_progress" if fresh else "watch")
+
+
+def attention_priority(view):
+    due = _time(view.get("next_check_at"))
+    return (not view["report_now"], view.get("action") in {"watch", None},
+            due or datetime.max.replace(tzinfo=timezone.utc))
+
+
 def snapshot(state, *, now=None, runtime=None):
     now = now or _now()
     if now.tzinfo is None:
@@ -568,11 +595,12 @@ def snapshot(state, *, now=None, runtime=None):
             "phase": phase, "runtime_matches": not drift, "runs": runs, "forecast": forecast, "alerts": alerts,
             "incident": incident, "last_report": last or None,
             "report_now": bool(fresh), "new_alerts": fresh, "next_check_at": check,
+            "action": _next_action(phase, fresh),
             "local_receipt": (state["local"] or {}).get("path"), "delivery_receipt": (state["delivery"] or {}).get("path"),
             "external_action_authorized": False}
 
 
-def _verified_scope(state, files, versions):
+def _verified_scope(state, files, versions, *, observe=None):
     """Count actual native cells, never repeated main batches or out-of-scope fixes."""
     primary = set()
     repairs = set()
@@ -587,7 +615,8 @@ def _verified_scope(state, files, versions):
             raise ValueError("every planned run needs native Excel verification")
         versions.extend(run["pack"])
         versions.extend(_file_version(p) for p in (manifest, excel, gate))
-        if not standard_review_status(manifest, rescan=True)["verified"]:
+        collect = partial(observe, manifest) if observe is not None else None
+        if not standard_review_status(manifest, rescan=True, observe=collect)["verified"]:
             raise ValueError("every planned run needs full/all evidence and native Excel verification")
         native = _read(manifest)
         versions.extend(_read(excel)["inputs"])
@@ -625,7 +654,7 @@ def _reject_conflict(record, state, delivery):
             or record.get("endpoint", state["endpoint"]) != state["endpoint"])
 
 
-def _receipt(state, receipt, *, delivery=False):
+def _receipt(state, receipt, *, delivery=False, observe=None):
     if delivery and (state["endpoint"] not in {"forward", "writeback"} or not state["local"]):
         raise ValueError("no authorized delivery endpoint or verified local receipt")
     path = _within(state, receipt)
@@ -662,7 +691,7 @@ def _receipt(state, receipt, *, delivery=False):
                 or any(type(link.get(k)) is not int or link[k] != cells
                        for k in ("target_cells", "reviewed", "independent"))):
             raise ValueError("local release missing project gates, business coverage or final decision")
-        feedback = _verified_scope(state, files, versions)
+        feedback = _verified_scope(state, files, versions, observe=observe)
         qa = _within(state, link["qa"], work=False)
         if not qa.is_file() or not qa.stat().st_size or qa == path or qa in {Path(f["path"]) for f in files}:
             raise ValueError("separate QA required")
@@ -737,6 +766,8 @@ def update(path, action, actor, revision, *, now=None, **args):
             raise ValueError("unknown order action")
         detail = {k: str(v) for k, v in args.items() if v and k in {
             "to", "note", "reason", "promised_by", "next_report_at", "manifest", "new_task_dir"}}
+        if action == "report":
+            detail["alerts"] = current["alerts"]
         _save(path, state, action, actor, now, **detail)
         return state["revision"]
 
@@ -758,6 +789,7 @@ def watch(projects, *, now=None):
                     yield {"order": str(path), **view}
             except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
                 yield {"order": str(path), "phase": "inspect_record", "report_now": True,
+                       "action": "check_evidence",
                        "external_action_authorized": False}
 
 

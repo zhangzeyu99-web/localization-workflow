@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from openpyxl import Workbook
-from utils.editorial_focus import compare_basic_drafts, focus_plan, review_coverage
+from utils.editorial_focus import compare_basic_drafts, focus_plan, review_coverage, scene_drafts
 
 from utils.large_text_multilingual_executor import (
     ExecutionSummary,
@@ -532,6 +532,7 @@ def _run_pipeline(
     initial_lint_path = work_dir / "cache_lint.json"
 
     focus = {}
+    prior_scene_rows = []
 
     def lint_initial() -> dict[str, Any]:
         from utils.semantic_regression import NARRATIVE_REPAIR_HINTS
@@ -548,6 +549,8 @@ def _run_pipeline(
         ]
         _write_json(initial_lint_path, {**result, **({"deferred_to_full_review": deferred} if deferred else {})})
         initial_rows = _read_jsonl(translation.cache_jsonl)
+        if proofread_mode in {"sampled", "full"}:
+            prior_scene_rows.extend(scene_drafts(initial_rows))
         if basic and draft_path.resolve() != Path(translation.cache_jsonl).resolve():
             growth = compare_basic_drafts(_read_jsonl(draft_path), initial_rows, target_langs)
             _write_json(work_dir / "basic_expansions.json", growth)
@@ -595,7 +598,8 @@ def _run_pipeline(
             )
             _write_json(final_lint_path, result)
             selected_rows = _read_jsonl(final_cache)
-            _write_json(work_dir / "final_editorial_focus.json", focus_plan(selected_rows))
+            _write_json(work_dir / "final_editorial_focus.json",
+                        focus_plan(selected_rows, originals=prior_scene_rows))
             surface = scan_cache_surface(selected_rows, target_langs)
             _write_json(work_dir / 'final_surface_precheck.json', surface)
             if result["hard_blockers"]:

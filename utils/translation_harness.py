@@ -21,7 +21,9 @@ from openpyxl import load_workbook
 from process_language import _load_term_base
 from utils.excel_reader import get_text_pairs, read_language_file, resolve_language_index
 from utils.language_config import SUPPORTED_TRANSLATION_LANGUAGES, normalize_language_code
-from utils.localization_quality_policy import QUALITY_POLICY_VERSION, localization_quality_policy, requires_name_semantic_check
+from utils.localization_quality_policy import (
+    QUALITY_POLICY_VERSION, localization_quality_policy, purpose_fields, requires_name_semantic_check,
+)
 from utils.localization_tradeoffs import (
     compact_budget, comparison_fields, copy_role, declared_type, role_guidance, type_columns, validate_review_length,
 )
@@ -588,7 +590,10 @@ def _validate_response_surface(workpack: list[dict[str, Any]], responses: dict[R
         if failures:
             raise ValueError(f'format integrity failed for ID {row_id}: {failures}')
         if lang:
-            validate_review_length(row, lang, row.get("current_target", ""), translation)
+            checked = row
+            if row.get("ui_context"):
+                checked = dict(row, context={**purpose_fields(row)[0], **row["ui_context"]})
+            validate_review_length(checked, lang, row.get("current_target", ""), translation)
             validate_gameplay(row, lang, translation)
 
 

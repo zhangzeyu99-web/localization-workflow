@@ -244,7 +244,7 @@ def _language_context(value: Any, lang: str, *, english_reference: bool = False)
         if isinstance(node, dict):
             result = {}
             for field, item in node.items():
-                if field in ('editorial_hint', 'screen_evidence', 'ui_layouts', 'project_rules') and (
+                if field in ('editorial_hint', 'screen_evidence', 'ui_layouts', 'project_rules', 'name_word_limits') and (
                         not isinstance(item, dict) or lang not in item.get('translations', {})):
                     continue
                 if (field in ('translations', 'accepted_variants') and isinstance(item, dict)
@@ -872,7 +872,10 @@ def _retry_validated_cells(
                     continue
                 try:
                     normalized = validate(row, by_cell[key])
-                    validate_new_expansion(row, normalized, phase)
+                    # Locked glossary proposals still go to the auditor, who must
+                    # retain the bound term or flag a conflict, never publish the FIX.
+                    if phase != "review" or not is_fixed_glossary_seed(row):
+                        validate_new_expansion(row, normalized, phase)
                     accepted[key] = normalized
                 except ValueError as exc:
                     feedback[key] = str(exc)

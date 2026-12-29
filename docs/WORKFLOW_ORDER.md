@@ -43,6 +43,8 @@ py -3 -B -X utf8 $v2 resume --manifest $manifest --order $order --actor $owner -
 
 ## 验收与收尾
 
+批后需要比较实际选稿、交接等待与免催率时，按[原单对照与耗时](WORKFLOW_OBSERVATION.md)离线读取。新主批在封存输入时选样。没有预选记录的旧单只做回放，不为收集样本迁移或重跑。
+
 **异常收尾。** 原生先完成而订单进程意外退出时，不重新发请求。核对进程和绑定后，按原流程先通过 `verify-excel` 与 `verify-standard`，用 `reconcile` 复验后补记已完成。首次准备失败且无清单、无请求、无断点时，可用同一命令加 `--new-task-dir <新空目录>`，保留旧目录证据和订单总量，不能用它替换已有进度。两种操作都须当前持有人、最新 revision 和实际原因。
 
 ```powershell

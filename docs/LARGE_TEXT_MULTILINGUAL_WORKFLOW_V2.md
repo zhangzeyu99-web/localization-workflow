@@ -57,6 +57,12 @@
 - `text_type` 使用拆分后的小写类型头；英文主源和双源还要在两边分别提供当前 `reference_en`。绑定示例见 [范围验证](../tests/test_localization_context.py)。地区葡语必须明确区分 `pt-PT`、`pt-BR`。
 - 离线比较：`scripts/run_quality_harness.py <标注.json> --review-predictions <答复.json> --json`，用唯一名称对齐 `review_cases` 与答复列表，见 [用例](../tests/test_editorial_p1.py)。替代译法未获确认时待复核，不按字符降幅验收。详见 [短译取舍](readability-abbreviation-gate.md)。
 
+### 短稿、引导与效果核实
+
+新单导入时按用途区分短标签、操作引导和内心独白。界面标签可从简，教学文案保留具体动作和对象。剧情校后变长可比较更直接的说法，不压掉人物语气。名称限词仅在[已确认的具体范围](WORKFLOW_OBSERVATION.md)内使用；分别计可见名称，不把程序结构计入，也不把预算当成要写满的目标。发生不可兼得的冲突时保留完整证据待裁决。
+
+标准增强仍用全量首校、独立全量二审和原生双验收。批后用 `observe` 复核原单与实际终稿；样本用于评估选稿，不减校、不授权重跑。没有实机证据只报告估宽。
+
 ### 项目反馈和实机复测
 
 可选，沿用 `prepare-pack` / `run` 的 `--lqa-evidence` 和 `--lqa-scope`。执行方只依据本单已有确认记录整理，不要求用户逐项填表。没有证据就沿用词表、两轮校对与保守估宽，不扫描历史单。普通入口的布局提示不等于已绑定逐格裁决。

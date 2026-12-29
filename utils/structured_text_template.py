@@ -276,20 +276,25 @@ def _plain_context(parts: list[TemplatePart]) -> str:
 
 def json_punctuation_surface(source: str, target: str) -> str:
     """Check readable target leaves only after the complete JSON contract passes."""
+    return '\n'.join(display_texts(source, target))
+
+
+def display_texts(source: str, target: str) -> list[str]:
+    """Keep each translatable JSON string separate from metadata and adjacent labels."""
     if not source.lstrip().startswith(("[", "{")) or json_structure_issues(source, target):
-        return target
+        return [target]
     try:
         left, right = parse_template(source), parse_template(target)
     except ValueError:
-        return target
+        return [target]
     if not left.is_json or not right.is_json:
-        return target
+        return [target]
     chinese_slots = any(CJK_RE.search(part.value) for parts in left.leaves.values() for part in parts)
-    return '\n'.join(
+    return [
         ''.join(part.value for part in right.leaves[path] if part.kind == 'text')
         for path, parts in left.leaves.items()
         if not _fixed_json_string(''.join(part.value for part in parts), parts, chinese_slots)
-    )
+    ]
 
 
 def translation_slots(template: ParsedTemplate) -> list[TranslationSlot]:

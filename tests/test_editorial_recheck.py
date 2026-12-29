@@ -196,3 +196,25 @@ def test_native_basic_repair_keeps_draft_and_bound_reason(tmp_path, monkeypatch)
     assert read("basic_draft")["translations"]["EN"] == "Claim"
     assert read("initial_cache")["translations"]["EN"] == "Collect"
     assert read("basic_expansions")["checks"][0]["status"] == "reason_recorded"
+def test_scene_reversal_uses_both_final_decisions_and_real_rows():
+    from utils.editorial_focus import focus_plan, scene_drafts
+
+    def story(row, cn, word, scene="hall", book="a", purpose="旁白"):
+        return dict(key=str(row), id=f"line{row}", row=row, sheet="Events", source_file=book, cn=cn,
+                    context=dict(text_type=purpose, scene=scene), translations={"FR": word, "ES": "capa"})
+
+    def flags(first="cape", last="manteau", selected=None, cn="他拿走红色披肩。", **fields):
+        drafts = [story(11, "她披上红色披肩。", first), story(27, cn, last, **fields)]
+        finals = [dict(drafts[i], translations={"FR": text, "ES": "capa"})
+                  for i, text in enumerate((last, selected or first))]
+        report = focus_plan(finals, originals=scene_drafts(drafts))
+        return {r for r in report["by_reason"] if r.startswith("check_scene_swap:")}
+
+    assert flags() == {"check_scene_swap:FR:R27", "check_scene_swap:FR:R11"}
+    assert not flags(selected="manteau")
+    assert not flags(cn="另一个人打开了门。")
+    assert not flags(scene="outside")
+    assert not flags(scene="unknown")
+    assert not flags(book="b")
+    assert not flags(purpose="卡名")
+    assert not flags(first="chapeau", last="chapeaux")

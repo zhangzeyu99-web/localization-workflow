@@ -253,3 +253,148 @@ def test_mixed_slot_scope_checked_after_render_and_on_receipt_replay(tmp_path):
     wire = transport_row(fix, "audit")
     assert wire["player_checks"][0].startswith("reset:")
     assert "ui_length" not in wire and "fit_checks" not in wire
+
+
+def test_new_input_aliases_and_story_growth_are_not_a_word_cap(tmp_path):
+    from utils.localization_quality_policy import is_spoken_turn, requires_narrative_review
+    from utils.localization_tradeoffs import copy_role, is_compact_copy, ui_layout
+    src = tmp_path / "roles.xlsx"
+    wb = Workbook()
+    wb.active.append(["ID", "CN", "EN", "用途"])
+    for i, (source, target, use) in enumerate([
+        ("我还敢相信他吗？", "Can I still trust him?", "内心独白：在后台"),
+        ("我", "Me", "短标签"),
+        ("将钥匙拖到门上", "Drag the key to the door", "操作引导"),
+        ("开门", "Open", "按钮：下一句是内心独白"),
+    ], 1):
+        wb.active.append([i, source, target, use])
+    wb.save(src)
+    wb.close()
+    p = prepare_pack(inputs=[src], history_dirs=[], work_dir=tmp_path / "scope",
+                     term_base=None, task_mode="review", target_langs=["EN"])
+    rows = [json.loads(line) for line in p.items_jsonl.read_text(encoding="utf8").splitlines()]
+    thought, label, guide, button = rows
+    assert list(map(copy_role, rows)) == ["story", "control", "instruction", "control"]
+    assert requires_narrative_review(thought) and not is_spoken_turn(thought)
+    assert "在后台" in thought["context"]["text_type"] and not requires_narrative_review(button)
+    assert is_compact_copy(label) and not is_compact_copy(guide) and ui_layout(guide) is False
+    assert "gameplay" in focus_reasons(guide)
+    audit = dict(thought, current="Trust him?", suggested="Can I still trust him?", lang="EN")
+    check = transport_row(audit, "audit")
+    assert "candidate grew" in check["editorial_check"]
+    assert "ui_length" not in check and "name_words" not in check
+    assert "candidate grew" not in str(transport_row(dict(audit, suggested=audit["current"]), "audit"))
+    # The historical source snapshot retains the old route, hence the original audit key.
+    assert not requires_narrative_review({"context": {"text_type": "内心独白：在后台"}})
+
+
+def test_instruction_keeps_player_questions_and_gestures_without_button_limits():
+    from utils.large_text_multilingual_executor import _validate_draft
+    from utils.large_text_multilingual_proofread import _validate_suggestions, _validate_audit
+
+    guide = dict(cn="点击此处，查看每日首次必得的奖励！", context={"text_type": "instruction"},
+                 review_key="k", translations={"EN": "Tap here to see the first guaranteed reward each day!"})
+    for phase in ("translate", "review", "audit"):
+        wire = transport_row(dict(guide, lang="EN", current=guide["translations"]["EN"]), phase, ["EN"])
+        assert {v.split(":")[0] for v in wire["player_checks"]} >= {"gesture", "promise", "reset"}
+        assert "ui_length" not in wire
+    target = "Switch multiplier"
+    original = "Tap here to switch multipliers"
+    item = dict(guide, cn="点击这里切换倍数", translations={"EN": original})
+    first = dict(review_key="k", lang="EN", status="FIX", suggested=target, reason="Short label")
+    fix = dict(item, lang="EN", current=original, suggested=original, status="KEEP")
+    audit = dict(review_key="k", lang="EN", decision="REVISE", final=target, reason="Short label")
+    for check in (lambda: _validate_draft(item, "EN", target),
+                  lambda: _validate_suggestions([item], [first], ["EN"]),
+                  lambda: _validate_audit([fix], [audit])):
+        with pytest.raises(ValueError, match="gesture"):
+            check()
+    for ok in ("Tap to switch", "Press here to switch multipliers", "Touch here to switch multipliers"):
+        _validate_draft(item, "EN", ok)
+    _validate_draft(dict(item, context={"text_type": "按钮"}), "EN", target)
+    _validate_draft(dict(item, source_mode="en"), "EN", target)
+    _validate_draft(dict(item, template_segment=True), "EN", target)
+    _validate_draft(dict(item, cn="无需点击此处，直接切换倍数"), "EN", target)
+    _validate_draft(dict(item, cn="点击按钮后，必须切换倍数吗？"), "EN", "Must I switch multipliers?")
+
+
+def test_use_count_addition_is_not_merely_a_bonus_or_doubling():
+    from utils.semantic_constraints import gameplay_issues
+    source = "获得了新道具！合并可累加使用次数。"
+    for language, bad, good in [
+        ("EN", "Merge for more uses.", "Merge to add their uses together."),
+        ("EN", "Merge to increase the number of uses.", "Merging combines the use counts."),
+        ("EN", "Merge to double the number of uses!", "Merge to add up the uses."),
+        ("EN", "Merge to double the uses!", "Merging adds up the remaining uses."),
+        ("FR", "Fusionnez pour plus d’utilisations.", "Fusionnez pour cumuler les utilisations."),
+        ("ES", "Combina para obtener más usos.", "Combina para sumar los usos."),
+        ("PT", "Combine para ter mais usos.", "Combine para somar os usos."),
+        ("DE", "Kombiniere für mehr Einsätze!", "Beim Kombinieren werden die Einsätze addiert."),
+        ("TR", "Daha fazla kullanım için birleştir.", "Birleştirince kalan kullanım hakları toplanır."),
+        ("RU", "Объедините, чтобы получить больше использований.", "При объединении число использований суммируется."),
+        ("VI", "Ghép để có thêm lượt dùng.", "Khi ghép, số lượt dùng được cộng lại."),
+        ("TH", "รวมเพื่อเพิ่มจำนวนครั้งการใช้", "เมื่อรวมแล้ว จำนวนครั้งที่ใช้ได้จะรวมกัน"),
+    ]:
+        assert gameplay_issues(source, bad, language)
+        assert not gameplay_issues(source, good, language)
+        if "double" in bad:
+            assert gameplay_issues(source, f"{good} {bad}", language)
+        else:
+            assert not gameplay_issues(source, f"{good} {bad}", language)
+        assert not gameplay_issues("合并可增加使用次数", bad, language)
+        assert not gameplay_issues("合并不再累加使用次数，改为翻倍", bad, language)
+        assert not gameplay_issues(source, bad, language, partial=True)
+    assert gameplay_issues(source, "You got a new item! Merge for more uses.", "EN")
+    assert gameplay_issues(source, "You've got some new items! Merge for more uses.", "EN")
+    assert gameplay_issues(source, "Item added! Merge for more uses.", "EN")
+    assert not gameplay_issues(source, "Use counts are combined. Merge for more uses.", "EN")
+    checks = transport_row({"cn": source, "text_type": "instruction"}, "review")["player_checks"]
+    assert any(x.startswith("scope:") for x in checks)
+
+
+def test_cosmetic_phrases_cannot_authorize_growing_an_existing_short_label():
+    row = dict(cn="我", text_type="短提示", translations={"EN": "Me"}, current="Me")
+    for phase, change in (("review", dict(lang="EN", suggested="My rank")),
+                          ("audit", dict(lang="EN", decision="ACCEPT", final="My rank")),
+                          ("audit", dict(lang="EN", decision="REVISE", final="My rank"))):
+        for reason in ["meaning: clarity and consistency", "grammar: better readability",
+                       "term: aligns with other labels", "meaning: for a more natural style",
+                       "meaning: 更贴合其他按钮风格", "format: only to match the UI style",
+                       "meaning: to improve readability", "grammar: More fluent wording",
+                       "meaning: consistency with other UI labels", "term: for consistency with other screens",
+                       "format: 标准化风格"]:
+            with pytest.raises(ValueError):
+                validate_new_expansion(row, dict(change, reason=reason), phase)
+        validate_new_expansion(dict(row, cn="我的排名"), dict(change, reason="meaning: 'Me' omits rank"), phase)
+        validate_new_expansion(dict(row, cn="我的排名"), dict(change, reason="term: align with the official My Rank label"), phase)
+        validate_new_expansion(dict(row, cn="我的排名"), dict(change, reason="term: matches the other confirmed game labels"), phase)
+        validate_new_expansion(row, dict(change, final="Me", suggested="Me", reason="ok"), phase)
+
+
+def test_ordinary_name_limit_on_existing_and_corrected_value(tmp_path):
+    book = Workbook()
+    src = tmp_path / "short.xlsx"
+    book.active.append(["ID", "CN", "FR", "用途"])
+    book.active.append(["1", "蓝色宝石戒指", "Bague à la pierre bleue", "卡名"])
+    book.save(src)
+    book.close()
+    (tmp_path / "localization_ui.json").write_text(json.dumps({
+        "project": tmp_path.name, "name_words": {"卡名": {"FR": 3}}}), encoding="utf8")
+    pack = prepare_translation_harness(src, lang="fr", output_dir=tmp_path / "small")
+    item = json.loads(pack.workpack_path.read_text(encoding="utf8"))
+    assert item["name_words"] == {"fr": {"max": 3, "current": 4}}
+    _, _, states, _ = run_machine_review(str(src), auto_fix=False, lang="fr")
+    current = states[1].fixed_translation
+    preview = dict(id=1, original="蓝色宝石戒指", translation=current, context=states[1].ui_context)
+    assert "name_words" in format_batch_prompt([preview], 1, 1, lang="fr")
+    write_review_files(tmp_path, [BatchInfo(1, 1, [1])], states, batch_type="main", lang="fr",
+                       input_path=str(src), ai_scope="all")
+    response = tmp_path / "batch_1_response.txt"
+    for answer in ("1 | KEEP", "1 | FIX | Grande bague de pierre bleue"):
+        response.write_text(answer, encoding="utf8")
+        with pytest.raises(ValueError, match="name_word_overflow"):
+            merge_review_batches(tmp_path, states)
+        assert states[1].fixed_translation == current
+    response.write_text("1 | FIX | Bague de pierre bleue", encoding="utf8")
+    merge_review_batches(tmp_path, states)
+    assert states[1].fixed_translation == "Bague de pierre bleue"

@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 import re
 
-from utils.localization_quality_policy import purpose_fields, requires_name_semantic_check
+from utils.localization_quality_policy import known_label, purpose_fields, requires_name_semantic_check
 from utils.localization_tradeoffs import (
     check_redundancy, compact_budget, comparison_fields, copy_role, is_compact_copy, needs_expansion_review,
     possible_short_ui, validate_new_expansion, validate_review_length,
@@ -52,7 +52,7 @@ def focus_reasons(row: dict, *, include_narrow: bool = False) -> list[str]:
         reasons.append("title_in_context")
     if row.get("name_semantic_check_required") or requires_name_semantic_check(row):
         reasons.append("name")
-    if role in {"rule", "commerce", "counter", "notice"} or (not primary_en and gameplay_facts(source)):
+    if role in {"rule", "commerce", "counter", "notice", "instruction"} or (not primary_en and gameplay_facts(source)):
         reasons.append("gameplay")
     if action_risk(cn) or (primary_en and re.search(
             r"\b(?:must|cannot|never|only|guaranteed|unless|per day|first|daily|weekly|claim|exchange|purchase)\b",
@@ -162,14 +162,56 @@ def _actor_variants(rows: list[dict]) -> dict[int, list[str]]:
     return flags
 
 
-def focus_plan(rows: list[dict]) -> dict:
+def scene_drafts(rows):
+    """Retain only same-scene inputs from the initial pass, not a second copy of the full cache."""
+    return [r for r in rows if known_label(purpose_fields(r)[0].get("scene")) and copy_role(r) == "story"]
+
+
+def _scene_reversals(originals, rows):
+    """Flag A->B / B->A after selection, never turn two editing decisions into an automatic substitution."""
+    previous = {r["key"]: r for r in originals if r.get("key")}
+    removed_index = defaultdict(list)
+    flagged = defaultdict(set)
+    for index, row in enumerate(rows):
+        old = previous.get(row.get("key"))
+        scene = purpose_fields(row)[0].get("scene")
+        if (not old or not known_label(scene) or not row.get("sheet") or not row.get("source_file") or not row.get("row")
+                or copy_role(row) != "story" or row.get("source_mode") == "en"
+                or any(old.get(k) != row.get(k) for k in ("source_file", "sheet", "row", "id", "cn", "context"))):
+            continue
+        # Require overlapping source wording. Do not infer co-reference from adjacency alone.
+        phrases = set(re.findall(r"(?=([\u3400-\u9fff]{3}))", str(row.get("cn") or "")))
+        if not phrases:
+            continue
+        for lang, target in (row.get("translations") or {}).items():
+            initial = old["translations"].get(lang)
+            if not initial or initial == target:
+                continue
+            before, after = (set(re.findall(r"[^\W\d_]{4,}", v.casefold())) for v in (initial, target))
+            removed, added = before - after, after - before
+            if not (added and removed):
+                continue
+            scope = (row["source_file"], row["sheet"], scene, lang)
+            for new in added:
+                for other, anchors, inserted in removed_index.get((scope, new), ()):
+                    if not anchors.isdisjoint(phrases) and any(w[:4] != new[:4] for w in inserted & removed):
+                        flagged[index].add(f"check_scene_swap:{lang}:R{rows[other]['row']}")
+                        flagged[other].add(f"check_scene_swap:{lang}:R{row['row']}")
+            for word in removed:
+                removed_index[scope, word].append((index, phrases, added))
+    return flagged
+
+
+def focus_plan(rows: list[dict], *, originals=None) -> dict:
     """A local checklist only. Keep physical coordinates even for duplicated business IDs."""
     flagged, ordinary = [], []
     reasons = Counter()
     variants = _actor_variants(rows)
+    reversals = _scene_reversals(originals, rows) if originals else {}
     for index, row in enumerate(rows):
         item = {key: row[key] for key in ("source_file", "sheet", "row", "id", "key") if key in row}
         item["reasons"] = focus_reasons(row, include_narrow=True) + variants.get(index, [])
+        item["reasons"].extend(sorted(reversals.get(index, ())))
         reasons.update(item["reasons"])
         (flagged if item["reasons"] else ordinary).append(item)
     sample = ordinary[::10]

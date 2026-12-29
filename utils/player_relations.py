@@ -28,6 +28,10 @@ def player_relations(source: str) -> dict[str, str]:
         facts["depleted"] = "no more hits on the exhausted slot this round"
     if re.fullmatch(r"(?:战斗中)?(?:减少|降低)(?:我方)?英雄(?:受到|所受)的?(?:全部|所有)?伤害[!！。]?", source):
         facts["damage_recipient"] = "heroes take the damage, not deal it"
+    if (re.search(r"(?:^|[，,。！!；;]\s*)(?:合并|合成)(?:后)?(?:可(?:以)?|会|将)?"
+                  r"(?:累加(?:剩余)?使用次数|(?:剩余)?使用次数(?:会|将)?(?:相加|累加))[。！!.\s]*$", source)
+            and source.count("次数") == 1):
+        facts["merge_uses"] = "combine the use counts by addition; not just more uses or a doubling"
     if (re.search(r"(?:立即|立刻|即刻)(?:获得|领取|收到)(?:赠送|额外|所有)?(?:奖励|赠礼|礼物)", source)
             and not re.search(r"次日|明[天早晚日晨]|翌日|第二天|延迟|下[一周月]|无法|不|未|取消|可在|之前", source)
             and len(re.findall(r"奖励|赠礼|礼物", source)) == 1):
@@ -53,6 +57,30 @@ _OUTGOING = {
     "es": r"reduce (?:todo )?el daño (?:que (?:los )?héroes (?:causan|infligen)|(?:causado|infligido) por los héroes)",
     "en": r"reduces? (?:all )?(?:the )?damage (?:dealt by (?:the |your )?heroes|(?:the |your )?heroes deal)(?: in battle)?",
 }
+_UNSPECIFIED_MERGE = {
+    "en": (r"merge(?: them)? (?:for more uses|to (?:get more uses|"
+           r"(?:double|increase) (?:the |their )?(?:number of )?uses))"),
+    "fr": r"fusionn(?:ez|e|er) pour (?:obtenir )?plus d['’]utilisations",
+    "es": r"(?:combina|fusiona) para (?:obtener |tener )?más usos",
+    "pt": r"(?:combin[ae]|fund[ae]|junt[ae]) para (?:obter |ter )?mais usos",
+    "de": r"(?:kombiniere|fusioniere|verschmelze) für mehr (?:einsätze|anwendungen|nutzungen)",
+    "tr": r"daha fazla kullanım için birleştir",
+    "ru": r"объедините(?: их)?, чтобы получить больше использований",
+    "vi": r"(?:ghép|hợp nhất) để có thêm lượt (?:dùng|sử dụng)",
+    "th": r"(?:รวม|ผสาน)เพื่อเพิ่มจำนวนครั้ง(?:ใน)?การใช้(?:งาน)?",
+}
+_SUM_EVIDENCE = {
+    "en": (r"\b(?:uses?|counts?)\b.{0,42}\b(?:added|sum(?:s|med)?|stack\w*|combin\w*|together)\b|"
+           r"\b(?:add\w*|sum(?:s|med)?|stack\w*|combin\w*)\b.{0,42}\b(?:uses?|counts?)\b"),
+    "fr": r"\b(?:cumul|addition|ajout|somme)\w*",
+    "es": r"\b(?:sum|acumul)\w*",
+    "pt": r"\b(?:som|acumul)\w*",
+    "de": r"\w*(?:addier|zusammen|summier)\w*",
+    "tr": r"\b(?:topla|ekle)\w*",
+    "ru": r"\b(?:сумм|склад|слож)\w*",
+    "vi": "cộng",
+    "th": "รวมกัน|บวก",
+}
 _DEPLETED = re.compile(
     r"(?:^|[.!;] )(?:(?:once|after|when) (?:a|the|this|that) slot (?:reaches|hits|has reached) its limit"
     r"|(?:the|this|that) slot has reached its limit)[.,;: ]+"
@@ -71,11 +99,18 @@ _DELAYED = re.compile(
 
 def contrary_reading(facts: dict, target: str, lang: str) -> str:
     """Return the first contradicted fact. Absence of a term proves nothing."""
-    if not facts.keys() & {"access", "damage_recipient", "card_pool", "task_gate", "depleted", "payout_now"}:
+    if not facts.keys() & {"access", "damage_recipient", "card_pool", "task_gate", "depleted", "payout_now", "merge_uses"}:
         return ""
     text = " ".join(target.casefold().split()).strip("¡!.")
     if "?" in text:
         return ""
+    if "merge_uses" in facts and lang in _UNSPECIFIED_MERGE:
+        # A separate description can carry the sum. Only flag a bare replacement instruction.
+        action = re.split(r"[.!]\s+", text)[-1].lstrip("¡")
+        prefix = text[:-len(action)]
+        if (re.fullmatch(_UNSPECIFIED_MERGE[lang], action)
+                and ("double" in action or not re.search(_SUM_EVIDENCE[lang] + r"|[+=]", prefix))):
+            return facts["merge_uses"]
     for key, patterns in (("access", _COMPLETE), ("damage_recipient", _OUTGOING)):
         if key in facts and lang in patterns and re.fullmatch(patterns[lang], text):
             return facts[key]

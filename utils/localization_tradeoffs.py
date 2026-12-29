@@ -5,6 +5,7 @@ import re
 
 from utils.editorial_signals import compare_copy, comparison_guide, gameplay_questions, player_checks, spoken_check
 from utils.localization_quality_policy import is_spoken_turn, purpose_fields, requires_narrative_review, split_purpose
+from utils.name_word_policy import name_word_count
 from utils.readability_checker import TEXT_TYPE_HEADERS
 from utils.semantic_constraints import gameplay_facts, is_ability_request
 from utils.semantic_constraints import is_text_fragment as _fragment
@@ -25,6 +26,7 @@ _ROLES = {
     "notice": ("mail", "standalone mail", "mail body", "announcement", "notice", "邮件", "邮件正文", "公告"),
     "title": ("title", "chapter title", "chapter_title", "story title", "activity title", "标题", "章节标题", "活动标题", "剧情标题", *_UI_TITLES),
     "profile": ("character profile", "character bio", "角色简介", "人物简介"),
+    "instruction": ("instruction",),
     "art": ("art label", "art lettering", "美术字"),
     "story": ("story",),
 }
@@ -34,6 +36,10 @@ _COUNTER = re.compile(
     r"(?:[：:（）()次\s/／0-9]|\{[\w.]+\}|%[ds]|<@\d+>)*"
 )
 COMPACT_ROLES = frozenset({"badge", "control", "counter", "name"})
+# Resolve aliases only while importing new sheets. Previously sealed review keys
+# and the recorded routing of old orders must remain reproducible.
+_INPUT_ALIASES = {"内心独白": "心声", "inner monologue": "心声", "短标签": "标签",
+                  "short label": "ui label", "操作引导": "instruction", "操作指引": "instruction"}
 _TAP_PREFIX = re.compile(
     r"^(?:(?:please\s+)?(?:click|tap)(?: here)? to|(?:cliquez|appuyez|touche)(?: ici)? pour|"
     r"(?:tippe|klicke)(?: hier)?,? (?:um|zum|zur)|(?:pulsa|toca)(?: aquí)? para|"
@@ -57,7 +63,11 @@ _GUIDANCE = {
     "story": "Preserve voice, referents, intent and delivery. Keep setups and corrections in their own turns; "
              "retain the effect, not the literal pun. Keep narration distinct from spoken lines. "
              "Compare adjacent translations for address, who speaks to whom, time of day and recurring names. "
-             "Preserve requests as requests, not commands. Never assume alternating speakers or invent missing turns.",
+             "Preserve requests as requests, not commands. Never assume alternating speakers or invent missing turns. "
+             "Keep thoughts internal. When fixing a line, test a direct edit before adding explanatory clauses. "
+             "Keep purposeful pauses and emphasis. No UI word cap.",
+    "instruction": "This teaches an operation, not a button. Preserve the gesture, object, destination, "
+                   "sequence, conditions and outcome. Do not remove the actual tap or drag to shorten it.",
     "notice": "Standalone copy: keep dates, actions, consequences and exceptions; remove only filler.",
     "title": "Keep the distinguishing image or theme. Resolve ambiguous nouns against the supplied scene. "
              "Do not turn a heading into an instruction.",
@@ -97,6 +107,9 @@ def declared_type(values, columns) -> str:
         if i is None or i >= len(values) or not isinstance(values[i], str):
             continue
         value = values[i].strip()
+        head, detail = split_purpose(value)
+        if head in _INPUT_ALIASES:
+            value = _INPUT_ALIASES[head] + (": " + detail if detail else "")
         if value and (i == typed or copy_role({"text_type": value}) != "general"):
             return value
     return ""
@@ -140,8 +153,16 @@ def needs_expansion_review(row: dict, before: str, after: str) -> bool:
 
 
 def comparison_fields(row: dict, role: str, stage: str, target_langs=(), *, include_layout_watch=False) -> dict:
-    if role == "story" and is_spoken_turn(row) and not _fragment(row) and row.get("source_mode") != "en":
-        cue = spoken_check(str(row.get("cn") or row.get("source") or ""))
+    if role == "story" and not _fragment(row):
+        cues = []
+        if is_spoken_turn(row) and row.get("source_mode") != "en":
+            cues.append(spoken_check(str(row.get("cn") or row.get("source") or "")))
+        if (stage == "audit" and row.get("current") and row.get("suggested")
+                and change_kind(row["current"], row["suggested"]) == "expanded"):
+            cues.append("The candidate grew. Keep the correction but compare a direct spoken or narrative "
+                        "version without repeated explanation. Preserve voice, staging and intent; "
+                        "keep the original if it already works.")
+        cue = " ".join(filter(None, cues))
         return {"editorial_check": cue} if cue else {}
     if role in {"story", "art", "profile"}:
         return {}
@@ -172,9 +193,17 @@ def comparison_fields(row: dict, role: str, stage: str, target_langs=(), *, incl
         values = row.get("translations") or {}
     else:
         values = {row.get("lang"): row.get("current") or row.get("translation")}
+    caps = _name_limits(row)
     for lang, draft in values.items():
         if not lang:
             continue
+        if lang.upper() in caps:
+            count = {"max": caps[lang.upper()]}
+            if draft:
+                count["current"] = name_word_count(row, draft, lang)
+            if stage == "audit" and row.get("suggested"):
+                count["suggested"] = name_word_count(row, row["suggested"], lang)
+            result.setdefault("name_words", {})[lang] = count
         layout = layouts.get(lang.upper(), "unknown")
         if layout in {"fixed", "flexible"} and (compact or likely):
             result.setdefault("layout", {})[lang] = layout
@@ -209,11 +238,11 @@ def _scoped_prompt(row: dict, context: dict, allowed) -> dict:
     fields = dict(context)
     segment = _fragment(row)
     sources = {hit.get("source") for hit in row.get("term_hits") or [] if isinstance(hit, dict)}
-    for key in ("project_rules", "editorial_hint", "screen_evidence", "ui_layouts"):
+    for key in ("project_rules", "editorial_hint", "screen_evidence", "ui_layouts", "name_word_limits"):
         if key not in fields:
             continue
         values = fields.pop(key)["translations"]
-        if key == "screen_evidence" and segment:
+        if key in ("screen_evidence", "name_word_limits") and segment:
             continue  # A whole-control retest is not a proposed value for an individual slot.
         selected = {k: v for k, v in values.items() if k in allowed}
         if key in ("project_rules", "editorial_hint", "screen_evidence"):
@@ -239,7 +268,7 @@ def transport_row(row: dict, stage: str = "", target_langs=()) -> dict:
     if allowed and row.get("term_hits"):
         row = dict(row, term_hits=[_prompt_term(term, allowed) for term in row["term_hits"]])
     if ("project_rules" in context or "editorial_hint" in context or "screen_evidence" in context or "ui_layouts" in context
-            or "project_memory" in row or "lqa_links" in row or "editorial_links" in row):
+            or "name_word_limits" in context or "project_memory" in row or "lqa_links" in row or "editorial_links" in row):
         row = _scoped_prompt(row, context, allowed)
         context, value = purpose_fields(row)
     facts = {} if row.get("source_mode") == "en" else gameplay_facts(row.get("cn") or "", partial=_fragment(row))
@@ -281,7 +310,7 @@ def ui_layout(row: dict) -> bool | None:
         return True
     if role == "title":
         return is_compact_copy(row)
-    if role in {"story", "rule", "commerce", "profile", "notice", "art"}:
+    if role in {"story", "rule", "commerce", "profile", "notice", "art", "instruction"}:
         return False
     return None
 
@@ -297,6 +326,45 @@ def compact_budget(row: dict, lang: str, current: str | None):
         ui = is_ui_text(source, current or "")[0]
     result = assess_ui_length(row.get("id"), source, current, ui, lang)
     return result if result and result.policy != "exempt" else None
+
+
+def _name_limits(row):
+    limits = purpose_fields(row)[0].get("name_word_limits", {}).get("translations", {})
+    return limits if limits and not _fragment(row) and copy_role(row) == "name" else {}
+
+
+def name_word_overflow(row: dict, lang: str, value: str) -> str:
+    if maximum := _name_limits(row).get(lang.upper()):
+        count = name_word_count(row, value, lang)
+        if count > maximum:
+            return (f"name_word_overflow: {lang} counted {count}, max {maximum}; "
+                    "preserve identity and differences; report a conflict rather than clipping.")
+    return ""
+
+
+_TAP_GUIDE = re.compile(
+    r"(?:请)?(?:点击|点按|轻触)(?:此处|这里)[，, ]*(?:来)?(?:切换倍数|了解[^？?；;。！!\n]+的使用方法)[!！。.]*"
+)
+_RESULT_ONLY = {
+    "EN": r"(?:(?:switch|change)(?: the)? multipliers?|learn how to use [\w'’ -]+)",
+    "ES": r"(?:cambia|cambiar)(?: el| los)? multiplicador(?:es)?",
+    "FR": r"(?:change|changer|changez)(?: le| les| de)? multiplicateurs?",
+    "DE": r"multiplikator(?:en)? (?:wechseln|ändern)",
+    "PT": r"(?:muda|mude|mudar|altera|altere|alterar)(?: o| os)? multiplicador(?:es)?",
+}
+
+
+def scoped_copy_issue(row: dict, lang: str, value: str) -> str:
+    if problem := name_word_overflow(row, lang, value):
+        return problem
+    # A result-only label is fine on the button, but not in the tutorial teaching the tap.
+    pattern = _RESULT_ONLY.get(lang.upper())
+    if (pattern and row.get("source_mode") != "en"
+            and _TAP_GUIDE.fullmatch(str(row.get("cn") or row.get("source") or "").strip())
+            and not _fragment(row) and copy_role(row) == "instruction"
+            and re.fullmatch(pattern, value.strip(" ¡!."), re.I)):
+        return "instruction_gesture_missing: keep the tap/click in this instruction, not just the result."
+    return ""
 
 
 def _with_budget(row: dict, stage: str, target_langs) -> dict:
@@ -320,6 +388,8 @@ def validate_review_length(row: dict, lang: str, current: str, selected: str) ->
         rules = purpose_fields(row)[0].get("project_rules", {}).get("translations", {})
         if rules.get(lang.upper(), {}).get("copy") == "preserve":
             raise ValueError("Confirmed project wording is locked; report contradictions instead of editing.")
+    if problem := scoped_copy_issue(row, lang, selected):
+        raise ValueError(problem)
     if any(mark in selected for mark in ("\n", "\r", r"\n")):
         limit = compact_budget(row, lang, None)
         if limit and limit.policy == "hard":
@@ -386,9 +456,16 @@ def change_kind(before: str, after: str) -> str:
 
 
 _STYLE_ONLY = re.compile(
-    r"(?:(?:to )?(?:match|align with|consistent with|for consistency with) (?:the )?"
-    r"(?:other |another |adjacent |previous )+(?:\w+ ){0,3}(?:popups?|messages?|labels?|buttons?|copy|wording|rows?|strings?)"
+    r"(?:(?:only )?(?:to )?(?:match(?:es)?|aligns? with|consistent with|(?:for )?consistency with) (?:the )?"
+    r"(?:other |another |adjacent |previous )+(?:(?:ui|game|event|menu|screen|short) ){0,3}"
+    r"(?:popups?|messages?|labels?|buttons?|copy|wording|rows?|strings?|screens?)"
     r"(?: for (?:style|consistency|uniformity))?"
+    r"|(?:only )?(?:to )?(?:match|align with) (?:the )?(?:ui )?(?:style|tone|wording)"
+    r"|(?:for )?(?:a )?(?:better |more natural |improved |to improve )?(?:style|readability|clarity|consistency|fluency)"
+    r"(?: (?:and|&) (?:readability|clarity|consistency|fluency))?"
+    r"|(?:more |for more )?(?:fluent|natural|consistent|clearer) (?:wording|phrasing|style)"
+    r"|(?:统一|标准化|改善|提高)(?:风格|措辞|可读性|流畅度|一致性)"
+    r"|(?:更|更加)?(?:符合|贴合)(?:其他|同屏|相邻)?(?:按钮|界面|标签|UI)(?:的)?(?:风格|语气|措辞)"
     r"|(?:为了?|仅为)?(?:(?:与|和|跟)(?:另[一几]?处|其[他它]|相邻|上[一个条]?|同屏)|两处|多处|同屏)"
     r"(?!.{0,28}(?:不一致|术语|核准|已确认|定名))[^，,；;。.!]{0,28}(?:统一|一致)"
     r"|(?:为了?|仅为)?(?:保持一致|统一(?:风格|措辞|用词|文案|说法|语气)))[\s.!。]*", re.I)

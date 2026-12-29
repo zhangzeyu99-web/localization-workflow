@@ -22,7 +22,9 @@ from utils.source_reference import classify_english_reference, normalize_source_
 from utils.name_policy import evaluate_name_translation, find_name_collisions, resolve_name_type
 from utils.punctuation_policy import punctuation_issues
 from utils.readability_checker import check_readability
-from utils.localization_tradeoffs import declared_type, type_columns
+from utils.localization_tradeoffs import declared_type, scoped_copy_issue, type_columns
+from utils.project_ui_policy import load_ui_policy, ordinary_ui_context
+from utils.variable_checker import CheckResult
 from utils.review_consistency import GROUP_HARD_ISSUES, group_issues, history_issues, load_history_rows, normalized
 from utils.quality_harness_rules import (  # noqa: F401  (re-exported)
     BROKEN_BULLET_PATTERN,
@@ -332,6 +334,14 @@ def run_fixture(fixture: dict, lang: str = 'en') -> HarnessResult:
     return result
 
 
+def _scoped_checks(row, record, lang):
+    problem = scoped_copy_issue(row, lang, record["translation"])
+    if not problem:
+        return []
+    return [CheckResult(record["id"], problem.partition(":")[0], "error", problem,
+                        record["source"], record["translation"])]
+
+
 def scan_workbook(
     path: str | Path,
     lang: str = 'en',
@@ -354,6 +364,7 @@ def scan_workbook(
     fail_set = set(fail_on or (DEFAULT_HARD_ISSUES | GROUP_HARD_ISSUES))
     result = HarnessResult(passed=True)
     workbook_path = Path(path)
+    policy = load_ui_policy(workbook_path)
     wb = load_workbook(workbook_path, read_only=False, data_only=False)
     scanned_rows: list[dict] = []
 
@@ -413,6 +424,11 @@ def scan_workbook(
                 row_issues = check_row(row_id, source, target, lang=lang, punctuation_mode=punctuation_mode,
                                        text_type=text_type or name_type, term_lookup=strong_term_lookup, primary_en=primary_en)
                 row_issues.extend(_check_ui_length(row_id, source, target, lang, text_type))
+                if text_type:
+                    context = ordinary_ui_context(policy, lang, None, text_type, source, source_mode)
+                    scoped = {"context": context, "source_mode": source_mode, "cn": source,
+                              "translation_source": primary_en or source}
+                    row_issues.extend(_scoped_checks(scoped, numbered_rows[-1], lang))
                 if name_type:
                     row_issues.extend(
                         evaluate_name_translation(
@@ -580,6 +596,7 @@ def scan_cache_surface(rows: list[dict], target_langs: list[str]) -> dict:
             } if lang == 'en' else None
             issues = check_readability(record['id'], source, target, lang=lang, text_type=text_type,
                                        term_lookup=terms)
+            issues.extend(_scoped_checks(row, record, raw_lang))
             issues += _check_ui_length(record['id'], source, target, lang, text_type)
             issues += _check_surface_regressions(record['id'], source, target, lang)
             if any(issue.check_type == 'internal_token_leak' for issue in issues):

@@ -19,9 +19,17 @@ def parse(argv):
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("version")
     watch = sub.add_parser("watch", help="Read new orders under selected projects; never start work")
-    scope = watch.add_mutually_exclusive_group(required=True)
-    scope.add_argument("--project", type=Path, action="append", dest="projects")
-    scope.add_argument("--workspace", type=Path, help="Only immediate project children with a new order directory")
+    observe = sub.add_parser("observe", help="Offline comparison of scoped orders, no execution or writes")
+    observe.add_argument("--baseline", type=Path, action="append", default=[], help="Prior order.json")
+    observe.add_argument("--evidence", type=Path, help="Optional scoped, independently verified follow-up facts")
+    observe.add_argument("--compare-font", type=Path, action="append", default=[],
+                         help="Optional local TTF/OTF for paired static short-label widths, not device fit")
+    for command in (watch, observe):
+        scope = command.add_mutually_exclusive_group(required=True)
+        scope.add_argument("--project", type=Path, action="append", dest="projects")
+        scope.add_argument("--workspace", type=Path, help="Only immediate project children with a new order directory")
+        if command is observe:
+            scope.add_argument("--order", type=Path, action="append", dest="paths")
     create = sub.add_parser("open")
     create.add_argument("--project", type=Path, required=True)
     create.add_argument("--key", required=True)
@@ -71,13 +79,20 @@ def main(argv=None):
             result = {"order": str(orders.open_order(**args)), "revision": 1}
         elif action == "status":
             result = orders.snapshot(orders.load_order(args["path"]))
-        elif action == "watch":
+        elif action in {"watch", "observe"}:
             workspace = args["workspace"]
             if workspace and not workspace.is_dir():
                 raise ValueError("workspace directory unavailable")
             projects = args["projects"] if not workspace else [
                 d.parent.parent for d in workspace.resolve(strict=True).glob("*/_work/.orders") if d.is_dir()]
-            result = list(orders.watch(projects))
+            if action == "watch":
+                result = sorted(orders.watch(projects), key=orders.attention_priority)
+            else:
+                from utils.order_observation import observe
+                paths = args["paths"] or [p for d in projects for p in
+                                          sorted((d.resolve(strict=True) / "_work" / ".orders").glob("job-*/order.json"))]
+                facts = orders._read(args["evidence"])["orders"] if args["evidence"] else []
+                result = observe(paths, baseline=args["baseline"], evidence=facts, fonts=args["compare_font"])
         else:
             result = {"revision": orders.update(action=action, **args)}
     except (OSError, KeyError, ValueError, TypeError, RuntimeError, subprocess.SubprocessError) as exc:

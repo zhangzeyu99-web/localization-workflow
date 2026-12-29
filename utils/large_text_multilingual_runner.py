@@ -353,7 +353,8 @@ def project_feedback_status(manifest: dict, *, base: Path = Path("."), preparing
             "client_fit_verified": False, "writeback_approved": False}
 
 
-def _verify_review_targets(initial: Path, final: Path, languages: list[str], cells: int, receipts: dict) -> None:
+def _verify_review_targets(initial: Path, final: Path, languages: list[str], cells: int, receipts: dict,
+                           observe=None) -> None:
     """Bind paired receipts to the actual draft, including repeated rows and template slots."""
     from utils.large_text_multilingual_executor import _read_jsonl
     from utils.large_text_multilingual_proofread import (
@@ -393,6 +394,7 @@ def _verify_review_targets(initial: Path, final: Path, languages: list[str], cel
             structured = should_use_template(row)
             trusted = None if structured else _review_row(row, signature, languages)
             translations = dict(row["translations"])
+            proposals = {}
             for lang in languages:
                 original = translations[lang]
                 if structured:
@@ -409,16 +411,22 @@ def _verify_review_targets(initial: Path, final: Path, languages: list[str], cel
                         proposed[slot.slot_key] = receipts[(key, lang)][1]
                     validate_segment_selection(template, slots, lang, proposed, values)
                     translations[lang] = render_reviewed_target(template, slots, values)
+                    if observe is not None:
+                        proposals[lang] = render_reviewed_target(template, slots, proposed)
                 else:
                     translations[lang] = selected((signature, lang), original, trusted)
+                    if observe is not None:
+                        proposals[lang] = receipts[(signature, lang)][1]
             if result != {**row, "translations": translations}:
                 raise ValueError(f"final cache differs from review evidence for {row.get('key')}")
+            if observe is not None:
+                observe(row, proposals, translations)
     if len(used) != len(receipts):
         raise ValueError("review evidence includes unbound cells")
 
 
 def full_review_evidence(manifest: dict, cache: Path, cells: int, *, rescan: bool = False,
-                         base: Path = Path(".")) -> list[dict]:
+                         base: Path = Path("."), observe=None) -> list[dict]:
     """Bind both review stages to this task, including KEEP and structured slots."""
     from utils.editorial_focus import review_coverage
 
@@ -467,7 +475,7 @@ def full_review_evidence(manifest: dict, cache: Path, cells: int, *, rescan: boo
     # Only the controller stores versions, after validating both complete files.
     # Status polling and Excel readback should not rescan a large audit journal.
     # Older receipts did not bind the draft. Recheck those locally without API requests.
-    if saved == verified and not rescan:
+    if saved == verified and not rescan and observe is None:
         return verified
 
     def records(path):
@@ -499,7 +507,7 @@ def full_review_evidence(manifest: dict, cache: Path, cells: int, *, rescan: boo
                 or (item[0] == "KEEP" and decision == "REVERT")):
             raise ValueError("invalid independent audit receipt")
         receipts[key] = (*item, row)
-    _verify_review_targets(initial, cache, languages, cells, receipts)
+    _verify_review_targets(initial, cache, languages, cells, receipts, observe=observe)
     if pending or versions != [_file_version(p) for p in paths]:
         raise ValueError("missing independent audit or changed evidence")
     return verified
@@ -521,7 +529,7 @@ def _evidence_base(manifest: dict, manifest_path: Path) -> Path:
     return base
 
 
-def _excel_binding(manifest_path: Path) -> tuple:
+def _excel_binding(manifest_path: Path, *, rescan=False, observe=None) -> tuple:
     """Derive expected files from the run, not from a potentially partial receipt."""
     manifest_path = manifest_path.resolve(strict=True)
     root = manifest_path.parent
@@ -549,8 +557,8 @@ def _excel_binding(manifest_path: Path) -> tuple:
             or not bound.get("checked_rows") or bound["checked_rows"] * len(languages) != gate["checked_target_cells"]
             or bound.get("checked_target_cells", gate["checked_target_cells"]) != gate["checked_target_cells"]):
         raise ValueError("native cache and readback scope mismatch")
-    if manifest.get("review_evidence") is not None:
-        full_review_evidence(manifest, cache, gate["checked_target_cells"], base=base)
+    if manifest.get("review_evidence") is not None or rescan:
+        full_review_evidence(manifest, cache, gate["checked_target_cells"], base=base, rescan=rescan, observe=observe)
     else:
         project_feedback_status(manifest, base=base, config=config)
     paths = [manifest_path, config_path, cache, *files, *(Path(item["path"]) for item in snapshots)]
@@ -560,13 +568,13 @@ def _excel_binding(manifest_path: Path) -> tuple:
     return sources, files, cache, languages, bound, versions
 
 
-def excel_receipt_status(manifest_path: Path) -> dict:
+def excel_receipt_status(manifest_path: Path, *, rescan=False, observe=None) -> dict:
     path = manifest_path.resolve().parent / "native_excel_acceptance.json"
     try:
         receipt = read_json(path)
         if receipt.get("readback_verified") is not True:
             return {"state": "not_verified", "readback_verified": False}
-        _, files, _, _, bound, versions = _excel_binding(manifest_path)
+        _, files, _, _, bound, versions = _excel_binding(manifest_path, rescan=rescan, observe=observe)
         if (receipt.get("state") == "verified" and receipt.get("engine") == "Microsoft Excel"
                 and receipt["inputs"] == versions and receipt["cache_readback"] == bound
                 and len(receipt["files"]) == len(files)
@@ -578,19 +586,17 @@ def excel_receipt_status(manifest_path: Path) -> dict:
     return {"state": "stale", "readback_verified": False}
 
 
-def standard_review_status(manifest_path: Path, *, rescan: bool = False) -> dict:
+def standard_review_status(manifest_path: Path, *, rescan: bool = False, observe=None) -> dict:
     """A native completion or an Excel receipt by itself is not a release gate."""
     try:
         manifest = load_manifest(manifest_path)
         if manifest["inputs"].get("proofread_mode") != "full" or manifest["inputs"].get("audit_policy", "all") != "all":
             raise ValueError("standard review requires full/all")
-        if not excel_receipt_status(manifest_path)["readback_verified"]:
+        # Validate the exact workbook and both journals in one pass. Legacy jobs still
+        # need a full replay, even when no new observation was requested.
+        replay = rescan or observe is not None or manifest.get("review_evidence") is None
+        if not excel_receipt_status(manifest_path, rescan=replay, observe=observe)["readback_verified"]:
             raise ValueError("missing or stale review/Excel evidence")
-        if rescan or manifest.get("review_evidence") is None:
-            # Legacy native runs must supply the original evidence, never a synthetic count.
-            _, _, cache, langs, bound, _ = _excel_binding(manifest_path)
-            full_review_evidence(manifest, cache, bound["checked_rows"] * len(langs), rescan=True,
-                                 base=_evidence_base(manifest, manifest_path))
         status = {"verified": True, "scope": "native_only", "coverage": manifest["review_coverage"]}
         if feedback := project_feedback_status(manifest, base=_evidence_base(manifest, manifest_path)):
             status["project_feedback"] = feedback

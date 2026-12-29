@@ -42,6 +42,8 @@ CJK_PATTERN = re.compile(r'[\u3400-\u9fff]')
 MIN_NUMBERED_TERM_GROUP_SIZE = 3
 
 DEFAULT_HARD_ISSUES = {
+    'name_word_overflow',
+    'instruction_gesture_missing',
     'translation_not_text',
     'invalid_xml_character',
     'excel_text_too_long',

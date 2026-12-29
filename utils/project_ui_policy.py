@@ -9,7 +9,9 @@ from openpyxl import load_workbook
 
 from utils.language_config import SUPPORTED_TRANSLATION_LANGUAGES
 from utils.localization_context import context_columns
-from utils.localization_tradeoffs import is_compact_copy, possible_short_ui
+from utils.localization_quality_policy import split_purpose
+from utils.localization_tradeoffs import copy_role, is_compact_copy, possible_short_ui
+from utils.name_word_policy import LEXICONS
 
 _LAYOUTS = ("fixed", "flexible", "unknown")
 _FILE = "localization_ui.json"
@@ -36,7 +38,8 @@ def load_ui_policy(source: Path) -> dict:
             continue
         data = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=_unique)
         if (not isinstance(data, dict) or data.get("project") != base.name
-                or set(data) - {"project", "default", "screens"}
+                or set(data) - {"project", "default", "screens", "name_words"}
+                or not isinstance(data.get("name_words", {}), dict)
                 or data.get("default", "unknown") not in _LAYOUTS
                 or not isinstance(data.get("screens", {}), dict)):
             raise ValueError(f"invalid UI policy or project binding: {path}")
@@ -46,6 +49,12 @@ def load_ui_policy(source: Path) -> dict:
                            or lang != lang.upper() or mode not in _LAYOUTS
                            for lang, mode in modes.items())):
                 raise ValueError(f"invalid UI policy for screen {screen}: {path}")
+        for purpose, limits in data.get("name_words", {}).items():
+            if (split_purpose(purpose)[0] != purpose or copy_role({"text_type": purpose}) != "name"
+                    or not isinstance(limits, dict) or not limits
+                    or any(lang not in LEXICONS or type(limit) is not int or limit < 1
+                           for lang, limit in limits.items())):
+                raise ValueError(f"invalid name budget: {path}")
         return data
     return {}
 
@@ -92,6 +101,12 @@ def bind_layout(context, policy, languages, screen, source, source_mode):
         context = fields = {**fields, "screen": screen}
     if not policy:
         return context
+    if policy.get("name_words") and copy_role(hint) == "name":
+        purpose = split_purpose(str(fields.get("text_type") or ""))[0]
+        rules = policy["name_words"].get(purpose, {})
+        limits = {lang.upper(): rules[lang.upper()] for lang in languages if lang.upper() in rules}
+        if limits:
+            context = fields = {**fields, "name_word_limits": {"translations": limits}}
     modes = policy.get("screens", {}).get(screen, {})
     default = modes.get("*", policy.get("default", "unknown"))
     layouts = {lang.upper(): modes.get(lang.upper(), default) for lang in languages}
